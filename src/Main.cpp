@@ -19,7 +19,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 0, 1, 0 },
+	.Version = REL::Version{ 1, 0, 2, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -126,7 +126,8 @@ namespace
 
 	// ---------------------------------------------------------------- the room's shape
 	// Rays go out flat from above the bed in kDirs directions; each stops at the first wall (line-of-sight collision).
-	// Two heights, the longer one counts, so a wardrobe or a person standing in the room doesn't cut the room short.
+	// Four heights (knee to head), the longest one counts, so a table, a low ceiling beam, a wardrobe or a person standing
+	// in the room doesn't cut the room short.
 	// The room's own size is the 75th percentile of those distances (so one doorway or open side doesn't make the whole
 	// room huge), at least fMinRoomRadius and at most fMaxRoomRadius; in each direction the room ends at the wall or at
 	// that size, whichever is nearer.
@@ -170,7 +171,7 @@ namespace
 		for (int i = 0; i < kDirs; ++i) {
 			const float ang = static_cast<float>(i) * 6.2831853f / kDirs;
 			float       best = 0.0f;
-			for (float h : { 150.0f, 220.0f }) {
+			for (float h : { 60.0f, 100.0f, 150.0f, 200.0f }) {
 				const RE::NiPoint3 from{ bp.x, bp.y, bp.z + h };
 				const RE::NiPoint3 to{ bp.x + std::cos(ang) * maxR, bp.y + std::sin(ang) * maxR, bp.z + h };
 				best = std::max(best, RayFree(world, from, to));
@@ -189,6 +190,25 @@ namespace
 		}
 		logger::info("room around bed {:08X}: size {:.0f}, walls every 30 deg: {}{}", g_room.bed, g_room.size, dirs,
 			world ? "" : "(no physics world: plain circle)");
+	}
+
+	// true when a wall (line-of-sight collision) stands between the bed and a_pos at every height
+	bool WallBetween(RE::TESObjectREFR* a_bed, const RE::NiPoint3& a_pos)
+	{
+		auto*      cell = a_bed->GetParentCell();
+		auto*      world = cell ? cell->GetbhkWorld() : nullptr;
+		const auto bp = a_bed->GetPosition();
+		if (!world) {
+			return false;
+		}
+		for (float h : { 60.0f, 100.0f, 150.0f, 200.0f }) {
+			const RE::NiPoint3 from{ bp.x, bp.y, bp.z + h };
+			const RE::NiPoint3 to{ a_pos.x, a_pos.y, bp.z + h };
+			if (RayFree(world, from, to) >= FlatDist(bp, a_pos) - 60.0f) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	float RoomReachToward(const RE::NiPoint3& a_bed, const RE::NiPoint3& a_pos)
@@ -331,12 +351,28 @@ namespace
 	}
 
 	// ---------------------------------------------------------------- where they wait: alias "Dest"
+	// The waiting spot must be clearly outside the room: on another floor, or beyond fMaxRoomRadius, or behind a wall and
+	// beyond the room's measured size. Never a seat inside the room itself.
+	bool GoodWaitingSpot(RE::TESObjectREFR* a_bed, RE::TESObjectREFR* a_spot)
+	{
+		const auto  bp = a_bed->GetPosition();
+		const auto  p = a_spot->GetPosition();
+		const float dz = p.z - bp.z;
+		if (dz <= -g_set.floorBelow || dz >= g_set.floorAbove) {
+			return true;
+		}
+		const float d = FlatDist(bp, p);
+		if (d > g_set.roomRadius + g_set.seatMargin) {
+			return true;
+		}
+		return d > g_room.size + g_set.seatMargin && WallBetween(a_bed, p);
+	}
+
 	void EnsureDest(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell)
 	{
 		const auto bedPos = a_bed->GetPosition();
-		const float outer = g_set.seatMargin;
 		if (auto cur = g_quest->GetAliasedRef(0).get();
-			cur && cur->GetParentCell() == a_cell && !cur->IsDisabled() && !InRoom(bedPos, cur->GetPosition(), outer)) {
+			cur && cur->GetParentCell() == a_cell && !cur->IsDisabled() && GoodWaitingSpot(a_bed, cur.get())) {
 			return;
 		}
 		RE::TESObjectREFR* seat = nullptr;
@@ -347,13 +383,20 @@ namespace
 			if (!r || r->IsDisabled() || r == a_bed) {
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
-			auto*      base = r->GetBaseObject();
-			const auto pos = r->GetPosition();
-			if (!base || InRoom(bedPos, pos, outer)) {
+			auto* base = r->GetBaseObject();
+			if (!base) {
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
-			const float d = pos.GetDistance(bedPos);
-			if (auto* furn = base->As<RE::TESFurniture>()) {
+			auto*      furn = base->As<RE::TESFurniture>();
+			const bool exit = base->Is(RE::FormType::Door) && r->extraList.HasType(RE::ExtraDataType::kTeleport);
+			if (!furn && !exit) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			if (!GoodWaitingSpot(a_bed, r)) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			const float d = r->GetPosition().GetDistance(bedPos);
+			if (furn) {
 				if (furn->furnFlags.any(RE::TESFurniture::ActiveMarker::kCanSit) && d < bestSeat) {
 					bestSeat = d;
 					seat = r;
@@ -361,7 +404,7 @@ namespace
 					bestFurn = d;
 					anyFurn = r;
 				}
-			} else if (base->Is(RE::FormType::Door) && r->extraList.HasType(RE::ExtraDataType::kTeleport) && d < bestExit) {
+			} else if (d < bestExit) {
 				bestExit = d;
 				exitDoor = r;
 			}
@@ -372,6 +415,12 @@ namespace
 			g_quest->ForceRefIntoAlias(0, pick);
 			logger::info("waiting spot: {:08X} {} ({:.0f} units from the bed)", pick->GetFormID(), pick->GetBaseObject()->GetName(),
 				pick->GetPosition().GetDistance(bedPos));
+			// everyone already sent out walks to the new spot
+			for (auto& sl : g_st.slots) {
+				if (auto* a = sl.actor ? RE::TESForm::LookupByID<RE::Actor>(sl.actor) : nullptr) {
+					a->EvaluatePackage(true, false);
+				}
+			}
 		} else {
 			logger::warn("no waiting spot found outside the room in this cell");
 		}
@@ -623,8 +672,9 @@ namespace
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			// sitting or lying on something outside the room (the bed next door): not in our room
-			if (auto furn = a->GetOccupiedFurniture().get(); furn && !InRoom(bedPos, furn->GetPosition())) {
-				Why(a, "sitting/lying on furniture outside the room");
+			if (auto furn = a->GetOccupiedFurniture().get(); furn && IsBed(furn.get()) && furn.get() != bed &&
+																 !InRoom(bedPos, furn->GetPosition())) {
+				Why(a, "lying in another bed outside the room");
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			strangerIn = true;
@@ -772,7 +822,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 1.0.1 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 1.0.2 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
