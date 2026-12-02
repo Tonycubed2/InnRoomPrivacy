@@ -2,8 +2,9 @@
 //
 // When you rent a room from an innkeeper (vanilla RentRoomScript: the innkeeper's "Bed" property becomes
 // player-owned for the rent time) and then walk into that room, every NPC in it who is not your follower is sent out:
-//  - The room is the space around the rented bed (InnRoomPrivacy.ini: fRoomRadius, same floor only), so rooms with
-//    open sides (the Bannered Mare balcony rooms) work without walls.
+//  - The room is measured from the bed: rays are cast from the bed in 36 directions to find the walls, so the room is
+//    the space up to the walls (same floor only). Open sides (the Bannered Mare balcony rooms) and doorways count up to
+//    the room's own size, capped by fMaxRoomRadius.
 //  - Each NPC gets the IRP_KeepAwayPackage (InnRoomPrivacy.esp: sandbox near a seat outside the room) through a quest
 //    alias, for fKeepAwayHours game hours (default 7). EvaluatePackage runs at once so they leave right away. Anyone who
 //    walks in later while the room is yours is sent out the same way.
@@ -18,7 +19,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 0, 0, 0 },
+	.Version = REL::Version{ 1, 0, 1, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -33,12 +34,13 @@ namespace
 	// ---------------------------------------------------------------- settings (Data\SKSE\Plugins\InnRoomPrivacy.ini)
 	struct Settings
 	{
-		float roomRadius = 320.0f;     // game units around the bed, measured flat
+		float roomRadius = 600.0f;     // most the room can reach from the bed, measured flat (walls stop it sooner)
+		float minRadius = 250.0f;      // the room always reaches at least this far (unless a wall is closer)
 		float floorAbove = 250.0f;     // how far above the bed's floor still counts as the room
 		float floorBelow = 100.0f;     // how far below
 		float keepAwayHours = 7.0f;    // game hours an NPC stays out
 		float unlockDistance = 200.0f; // the door unlocks when you or a follower are this close
-		float seatMargin = 350.0f;     // the waiting spot must be at least this far beyond the room edge
+		float seatMargin = 150.0f;     // the waiting spot must be at least this far beyond the room edge
 		bool  lockDoor = true;
 		bool  notify = true;
 	} g_set;
@@ -54,15 +56,16 @@ namespace
 		auto f = [&](const char* k, float def, float lo, float hi) {
 			return std::clamp(static_cast<float>(ini.GetDoubleValue("General", k, def)), lo, hi);
 		};
-		g_set.roomRadius = f("fRoomRadius", 320.0f, 100.0f, 2000.0f);
+		g_set.roomRadius = f("fMaxRoomRadius", 600.0f, 200.0f, 2000.0f);
+		g_set.minRadius = std::min(f("fMinRoomRadius", 250.0f, 100.0f, 2000.0f), g_set.roomRadius);
 		g_set.floorAbove = f("fFloorAbove", 250.0f, 50.0f, 1000.0f);
 		g_set.floorBelow = f("fFloorBelow", 100.0f, 20.0f, 1000.0f);
 		g_set.keepAwayHours = f("fKeepAwayHours", 7.0f, 0.5f, 48.0f);
 		g_set.unlockDistance = f("fUnlockDistance", 200.0f, 100.0f, 600.0f);
-		g_set.seatMargin = f("fSeatMargin", 350.0f, 0.0f, 2000.0f);
+		g_set.seatMargin = f("fSeatMargin", 150.0f, 0.0f, 2000.0f);
 		g_set.lockDoor = ini.GetBoolValue("General", "bLockDoor", true);
 		g_set.notify = ini.GetBoolValue("General", "bNotify", true);
-		logger::info("settings: radius {}, floor +{}/-{}, keep away {} h, lock door {}, unlock distance {}", g_set.roomRadius,
+		logger::info("settings: radius {}-{}, floor +{}/-{}, keep away {} h, lock door {}, unlock distance {}", g_set.minRadius, g_set.roomRadius,
 			g_set.floorAbove, g_set.floorBelow, g_set.keepAwayHours, g_set.lockDoor, g_set.unlockDistance);
 	}
 
@@ -108,6 +111,7 @@ namespace
 
 	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_lastEval;
 	std::chrono::steady_clock::time_point                                 g_nextScan{};
+	std::unordered_set<std::string>                                       g_said;
 
 	float Now()
 	{
@@ -115,15 +119,98 @@ namespace
 		return cal ? cal->GetDaysPassed() : 0.0f;
 	}
 
-	bool InRoom(const RE::NiPoint3& a_bed, const RE::NiPoint3& a_pos, float a_radius)
-	{
-		const float dx = a_pos.x - a_bed.x, dy = a_pos.y - a_bed.y, dz = a_pos.z - a_bed.z;
-		return dx * dx + dy * dy < a_radius * a_radius && dz > -g_set.floorBelow && dz < g_set.floorAbove;
-	}
-
 	float FlatDist(const RE::NiPoint3& a, const RE::NiPoint3& b)
 	{
 		return std::hypot(a.x - b.x, a.y - b.y);
+	}
+
+	// ---------------------------------------------------------------- the room's shape
+	// Rays go out flat from above the bed in kDirs directions; each stops at the first wall (line-of-sight collision).
+	// Two heights, the longer one counts, so a wardrobe or a person standing in the room doesn't cut the room short.
+	// The room's own size is the 75th percentile of those distances (so one doorway or open side doesn't make the whole
+	// room huge), at least fMinRoomRadius and at most fMaxRoomRadius; in each direction the room ends at the wall or at
+	// that size, whichever is nearer.
+	constexpr int kDirs = 36;
+	struct RoomShape
+	{
+		RE::FormID   bed = 0;
+		RE::NiPoint3 center;
+		float        reach[kDirs]{};
+		float        size = 0.0f;
+	} g_room;
+
+	float RayFree(RE::bhkWorld* a_world, const RE::NiPoint3& a_from, const RE::NiPoint3& a_to)
+	{
+		const float len = a_from.GetDistance(a_to);
+		if (!a_world || len < 1.0f) {
+			return len;
+		}
+		const float      s = RE::bhkWorld::GetWorldScale();
+		RE::bhkPickData pick;
+		pick.rayInput.from = RE::hkVector4(a_from.x * s, a_from.y * s, a_from.z * s, 0.0f);
+		pick.rayInput.to = RE::hkVector4(a_to.x * s, a_to.y * s, a_to.z * s, 0.0f);
+		pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kLOS);
+		{
+			RE::BSReadLockGuard guard(a_world->worldLock);
+			a_world->PickObject(pick);
+		}
+		return pick.rayOutput.HasHit() ? pick.rayOutput.hitFraction * len : len;
+	}
+
+	void MeasureRoom(RE::TESObjectREFR* a_bed)
+	{
+		auto*      cell = a_bed->GetParentCell();
+		auto*      world = cell ? cell->GetbhkWorld() : nullptr;
+		const auto bp = a_bed->GetPosition();
+		g_room = {};
+		g_room.bed = a_bed->GetFormID();
+		g_room.center = bp;
+		const float maxR = g_set.roomRadius + 300.0f;
+		std::vector<float> all;
+		for (int i = 0; i < kDirs; ++i) {
+			const float ang = static_cast<float>(i) * 6.2831853f / kDirs;
+			float       best = 0.0f;
+			for (float h : { 150.0f, 220.0f }) {
+				const RE::NiPoint3 from{ bp.x, bp.y, bp.z + h };
+				const RE::NiPoint3 to{ bp.x + std::cos(ang) * maxR, bp.y + std::sin(ang) * maxR, bp.z + h };
+				best = std::max(best, RayFree(world, from, to));
+			}
+			g_room.reach[i] = best;
+			all.push_back(best);
+		}
+		std::sort(all.begin(), all.end());
+		g_room.size = std::clamp(all[(all.size() * 3) / 4], g_set.minRadius, g_set.roomRadius);
+		for (auto& r : g_room.reach) {
+			r = std::min(r, g_room.size);
+		}
+		std::string dirs;
+		for (int i = 0; i < kDirs; i += 3) {
+			dirs += std::format("{:.0f} ", g_room.reach[i]);
+		}
+		logger::info("room around bed {:08X}: size {:.0f}, walls every 30 deg: {}{}", g_room.bed, g_room.size, dirs,
+			world ? "" : "(no physics world: plain circle)");
+	}
+
+	float RoomReachToward(const RE::NiPoint3& a_bed, const RE::NiPoint3& a_pos)
+	{
+		float ang = std::atan2(a_pos.y - a_bed.y, a_pos.x - a_bed.x);
+		if (ang < 0.0f) {
+			ang += 6.2831853f;
+		}
+		const float f = ang / 6.2831853f * kDirs;
+		const int   i0 = static_cast<int>(f) % kDirs;
+		const int   i1 = (i0 + 1) % kDirs;
+		return std::max(g_room.reach[i0], g_room.reach[i1]);  // the wider of the two neighbours: no gaps between rays
+	}
+
+	// a_extra: added to the room edge (used to keep the waiting spot clear of the room)
+	bool InRoom(const RE::NiPoint3& a_bed, const RE::NiPoint3& a_pos, float a_extra = 0.0f)
+	{
+		const float dz = a_pos.z - a_bed.z;
+		if (dz <= -g_set.floorBelow || dz >= g_set.floorAbove) {
+			return false;
+		}
+		return FlatDist(a_bed, a_pos) < RoomReachToward(a_bed, a_pos) + a_extra;
 	}
 
 	// ---------------------------------------------------------------- finding the rented bed
@@ -247,7 +334,7 @@ namespace
 	void EnsureDest(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell)
 	{
 		const auto bedPos = a_bed->GetPosition();
-		const float outer = g_set.roomRadius + g_set.seatMargin;
+		const float outer = g_set.seatMargin;
 		if (auto cur = g_quest->GetAliasedRef(0).get();
 			cur && cur->GetParentCell() == a_cell && !cur->IsDisabled() && !InRoom(bedPos, cur->GetPosition(), outer)) {
 			return;
@@ -310,7 +397,7 @@ namespace
 			auto* base = r->GetBaseObject();
 			if (base && base->Is(RE::FormType::Door) && !r->extraList.HasType(RE::ExtraDataType::kTeleport)) {
 				const auto p = r->GetPosition();
-				if (std::abs(p.z - bedPos.z) < 150.0f && FlatDist(p, bedPos) < g_set.roomRadius + 300.0f) {
+				if (std::abs(p.z - bedPos.z) < 150.0f && FlatDist(p, bedPos) < g_room.size + 200.0f) {
 					doors.push_back(r);
 				}
 			} else if (r != a_bed && IsBed(r)) {
@@ -411,6 +498,17 @@ namespace
 		logger::info("rental of bed {:08X} ended ({})", g_st.bed, a_why);
 		g_st.bed = 0;
 		g_st.active = false;
+		g_room = {};
+		g_said.clear();
+	}
+
+	// once per NPC and reason, so the log shows why someone in the room was not sent out
+	void Why(RE::Actor* a, const char* a_reason)
+	{
+		auto key = std::format("{:08X}|{}", a->GetFormID(), a_reason);
+		if (g_said.insert(key).second) {
+			logger::info("in the room, not sent out: {:08X} {} ({})", a->GetFormID(), a->GetName(), a_reason);
+		}
 	}
 
 	// ---------------------------------------------------------------- every half second
@@ -470,7 +568,10 @@ namespace
 		}
 
 		const auto bedPos = bed->GetPosition();
-		const bool playerIn = InRoom(bedPos, pc->GetPosition(), g_set.roomRadius);
+		if (g_room.bed != bed->GetFormID()) {
+			MeasureRoom(bed);
+		}
+		const bool playerIn = InRoom(bedPos, pc->GetPosition());
 		if (!g_st.active) {
 			if (!playerIn) {
 				return;
@@ -505,8 +606,11 @@ namespace
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			const auto pos = a->GetPosition();
-			const bool in = InRoom(bedPos, pos, g_set.roomRadius);
+			const bool in = InRoom(bedPos, pos);
 			if (IsFollower(a, pc)) {
+				if (in) {
+					Why(a, "follower - stays");
+				}
 				if (!in) {
 					followerOut = true;
 				}
@@ -519,11 +623,14 @@ namespace
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			// sitting or lying on something outside the room (the bed next door): not in our room
-			if (auto furn = a->GetOccupiedFurniture().get(); furn && !InRoom(bedPos, furn->GetPosition(), g_set.roomRadius)) {
+			if (auto furn = a->GetOccupiedFurniture().get(); furn && !InRoom(bedPos, furn->GetPosition())) {
+				Why(a, "sitting/lying on furniture outside the room");
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			strangerIn = true;
-			if (!a->IsInCombat()) {
+			if (a->IsInCombat()) {
+				Why(a, "in combat - left alone");
+			} else {
 				toEvict.push_back(a);
 			}
 			return RE::BSContainer::ForEachResult::kContinue;
@@ -580,6 +687,8 @@ namespace
 		std::scoped_lock lk(g_lock);
 		g_st = {};
 		g_lastEval.clear();
+		g_room = {};
+		g_said.clear();
 		std::uint32_t type, version, length;
 		while (a_intfc->GetNextRecordInfo(type, version, length)) {
 			if (type != kRecord || version != kRecordVersion) {
@@ -612,6 +721,8 @@ namespace
 		std::scoped_lock lk(g_lock);
 		g_st = {};
 		g_lastEval.clear();
+		g_room = {};
+		g_said.clear();
 	}
 
 	// ---------------------------------------------------------------- start-up
@@ -661,7 +772,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 1.0.0 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 1.0.1 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
