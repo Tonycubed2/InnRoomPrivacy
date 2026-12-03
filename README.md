@@ -1,4 +1,4 @@
-# Inn Room Privacy
+# Do Not Disturb - Inn Room Privacy
 
 A Skyrim SE/AE SKSE plugin by tonycubed2. A room you rent at an inn is yours alone.
 

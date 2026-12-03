@@ -93,8 +93,8 @@ jobs:
           if gh release view "$tag" > /dev/null 2>&1; then
             echo "Release $tag already exists, leaving it as it is"
           else
-            printf '%s\n' "${NOTES:-Inn Room Privacy $VERSION}" > notes.txt
-            gh release create "$tag" "dist/InnRoomPrivacy-$VERSION.zip" --target "$GITHUB_SHA" --title "Inn Room Privacy $VERSION" --notes-file notes.txt
+            printf '%s\n' "${NOTES:-Do Not Disturb - Inn Room Privacy $VERSION}" > notes.txt
+            gh release create "$tag" "dist/InnRoomPrivacy-$VERSION.zip" --target "$GITHUB_SHA" --title "Do Not Disturb - Inn Room Privacy $VERSION" --notes-file notes.txt
           fi
 
       - name: Upload to Nexus Mods
@@ -104,7 +104,7 @@ jobs:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
           file_id: ${{ vars.NEXUSMODS_FILE_ID }}
           filename: InnRoomPrivacy.zip
-          display_name: Inn Room Privacy
+          display_name: Do Not Disturb - Inn Room Privacy
           version: ${{ steps.in.outputs.version }}
           mod_id: ${{ vars.NEXUSMODS_MOD_ID }}
           changelog: ${{ steps.in.outputs.text }}
