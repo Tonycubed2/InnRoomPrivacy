@@ -77,7 +77,7 @@ jobs:
           zip="dist/InnRoomPrivacy-$VERSION.zip"
           if [ ! -f "$zip" ]; then echo "::error::$zip is not in the repository"; exit 1; fi
           unzip -l "$zip"
-          for f in InnRoomPrivacy.esp Seq/InnRoomPrivacy.seq SKSE/Plugins/InnRoomPrivacy.dll SKSE/Plugins/InnRoomPrivacy.ini SKSE/Plugins/InnRoomPrivacy_Rooms.ini; do
+          for f in InnRoomPrivacy.esp Seq/InnRoomPrivacy.seq SKSE/Plugins/InnRoomPrivacy.dll SKSE/Plugins/InnRoomPrivacy.ini SKSE/Plugins/InnRoomPrivacy_Rooms.ini InnRoomPrivacy_GPL-3.0.txt InnRoomPrivacy_CommonLibSSE-NG-EXCEPTIONS.txt InnRoomPrivacy_THIRD-PARTY-NOTICES.txt; do
             if ! unzip -l "$zip" "$f" > /dev/null; then echo "::error::MISSING $f in $zip - not uploading"; exit 1; fi
           done
           cp "$zip" InnRoomPrivacy.zip

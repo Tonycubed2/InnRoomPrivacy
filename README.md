@@ -37,3 +37,7 @@ The vanilla `RentRoomScript` on each innkeeper has a `Bed` property, and renting
 ## Building
 
 Visual Studio 2022 and CommonLibSSE-NG: `cmake --preset vs2022-windows`, then `cmake --build build --config Release`. Make the plugin with `python tools/make_esp.py InnRoomPrivacy.esp`.
+
+## License
+
+GPL-3.0-or-later with the Modding Exception and the GPL-3.0 Linking Exception (with Corresponding Source): the DLL statically links CommonLibSSE NG 16.2.0, which is licensed that way. See `LICENSE`, `CommonLibSSE-NG-EXCEPTIONS.txt` and `THIRD-PARTY-NOTICES.txt` (the other libraries: Hacker Disassembler Engine 64, SimpleIni, spdlog, {fmt}, DirectXTK, Xbyak). The release zip carries all three as `InnRoomPrivacy_*.txt`.
