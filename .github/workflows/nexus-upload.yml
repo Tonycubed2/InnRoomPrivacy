@@ -1,0 +1,111 @@
+name: Upload to Nexus Mods
+
+# Runs by itself on a push to main that adds or changes a release zip or the VERSION file: the version is read from
+# VERSION, the zip is dist/InnRoomPrivacy-<version>.zip (built on Tony's PC, nothing is built here), and the changelog
+# is dist/InnRoomPrivacy-<version>-changelog.txt (one line per entry).
+# Manual fallback: Actions tab -> "Upload to Nexus Mods" -> Run workflow.
+#
+# Needs, in the "nexus" environment (Settings -> Environments -> nexus):
+#   secret   NEXUSMODS_API_KEY  - personal API key from nexusmods.com/settings/api-keys
+#   variable NEXUSMODS_FILE_ID  - "File ID" of the main file (Files tab -> Advanced -> API)
+#   variable NEXUSMODS_MOD_ID   - "Unique Mod ID" (same dialog)
+# Until those exist the run stops early with a notice (the first upload of a new mod page is done on the website).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "dist/InnRoomPrivacy-*.zip"
+      - "VERSION"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (e.g. 1.0.19): uploads dist/InnRoomPrivacy-<version>.zip"
+        required: true
+      changelog:
+        description: "Changelog text (plain text; use ' | ' to separate lines)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    environment: nexus
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Version, changelog and settings
+        id: in
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_CHANGELOG: ${{ inputs.changelog }}
+          HAS_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
+          FILE_ID: ${{ vars.NEXUSMODS_FILE_ID }}
+          MOD_ID: ${{ vars.NEXUSMODS_MOD_ID }}
+        run: |
+          if [ -n "$IN_VERSION" ]; then
+            version="$IN_VERSION"; text="$(printf '%s\n' "$IN_CHANGELOG" | sed 's/ | /\n/g')"
+          else
+            version="$(tr -d ' \r\n' < VERSION)"
+            log="dist/InnRoomPrivacy-$version-changelog.txt"
+            text=""; if [ -f "$log" ]; then text="$(tr -d '\r' < "$log")"; fi
+          fi
+          skip=false
+          if [ "$HAS_KEY" != "true" ] || [ -z "$FILE_ID" ] || [ -z "$MOD_ID" ]; then
+            echo "::notice::Nexus settings not set yet (NEXUSMODS_API_KEY, NEXUSMODS_FILE_ID, NEXUSMODS_MOD_ID in the nexus environment) - not uploading"
+            skip=true
+          elif [ -z "$IN_VERSION" ] && gh release view "v$version" > /dev/null 2>&1; then
+            echo "v$version is already released - nothing to do"; skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          { echo "text<<CHANGELOG_EOF"; printf '%s\n' "$text"; echo "CHANGELOG_EOF"; } >> "$GITHUB_OUTPUT"
+
+      - name: Make sure the zip is there and complete
+        if: steps.in.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.in.outputs.version }}
+        run: |
+          zip="dist/InnRoomPrivacy-$VERSION.zip"
+          if [ ! -f "$zip" ]; then echo "::error::$zip is not in the repository"; exit 1; fi
+          unzip -l "$zip"
+          for f in InnRoomPrivacy.esp Seq/InnRoomPrivacy.seq SKSE/Plugins/InnRoomPrivacy.dll SKSE/Plugins/InnRoomPrivacy.ini SKSE/Plugins/InnRoomPrivacy_Rooms.ini; do
+            if ! unzip -l "$zip" "$f" > /dev/null; then echo "::error::MISSING $f in $zip - not uploading"; exit 1; fi
+          done
+          cp "$zip" InnRoomPrivacy.zip
+
+      - name: Create the GitHub release
+        if: steps.in.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.in.outputs.version }}
+          NOTES: ${{ steps.in.outputs.text }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag already exists, leaving it as it is"
+          else
+            printf '%s\n' "${NOTES:-Inn Room Privacy $VERSION}" > notes.txt
+            gh release create "$tag" "dist/InnRoomPrivacy-$VERSION.zip" --target "$GITHUB_SHA" --title "Inn Room Privacy $VERSION" --notes-file notes.txt
+          fi
+
+      - name: Upload to Nexus Mods
+        if: steps.in.outputs.skip != 'true'
+        uses: Nexus-Mods/upload-action@main
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ vars.NEXUSMODS_FILE_ID }}
+          filename: InnRoomPrivacy.zip
+          display_name: Inn Room Privacy
+          version: ${{ steps.in.outputs.version }}
+          mod_id: ${{ vars.NEXUSMODS_MOD_ID }}
+          changelog: ${{ steps.in.outputs.text }}
+          update_mod_version: true

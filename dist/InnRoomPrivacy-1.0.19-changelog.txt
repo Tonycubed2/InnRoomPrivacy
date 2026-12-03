@@ -1,0 +1,5 @@
+First release.
+Strangers in your rented inn room are sent out and kept out for 7 game hours; the room door locks behind them.
+The room is measured from the bed to its walls; rooms with open sides (Bannered Mare) and doorways work.
+Followers are never sent out, are kept in the room, and are left to Sleep In Bed when it sends them to bed.
+Nether's Follower Framework's tavern quest is stopped while the room is yours.

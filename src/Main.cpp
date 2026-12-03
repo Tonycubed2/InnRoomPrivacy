@@ -15,11 +15,13 @@
 #include "PCH.h"
 
 #include <SimpleIni.h>
+#include <deque>
+#include <sstream>
 
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 0, 2, 0 },
+	.Version = REL::Version{ 1, 0, 19, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -29,6 +31,9 @@ namespace
 {
 	constexpr auto          kPlugin = "InnRoomPrivacy.esp"sv;
 	constexpr std::uint32_t kSlots = 24;              // aliases 1..24 in IRP_EvictQuest; alias 0 = "Dest"
+	constexpr std::uint32_t kSeatAlias = 25;          // a chair in the room where followers wait
+	constexpr std::uint32_t kGuestFirst = 26;         // aliases 26..33: followers kept in the room
+	constexpr std::uint32_t kGuests = 8;
 	constexpr RE::FormID    kCurrentFollowerFaction = 0x0005C84E;
 
 	// ---------------------------------------------------------------- settings (Data\SKSE\Plugins\InnRoomPrivacy.ini)
@@ -92,6 +97,7 @@ namespace
 		bool         locked = false;
 		RE::FormID   key = 0;
 		bool         lockedByUs = false;
+		bool         notified = false;  // runtime only
 	};
 	struct State
 	{
@@ -104,12 +110,17 @@ namespace
 	std::mutex       g_lock;
 	State            g_st;
 	std::atomic_bool g_ready = false;
+	bool             g_restartQuest = false;  // a save from before 1.0.8: the quest has no Seat/Guest aliases until it restarts
 
 	RE::TESQuest*   g_quest = nullptr;
 	RE::TESFaction* g_evicted = nullptr;
 	RE::TESFaction* g_followerFaction = nullptr;
+	RE::TESQuest*   g_nffTavern = nullptr;  // Nether's Follower Framework "Follower Tavern" (nwsFollowerTavern)
+	RE::TESFaction* g_guestFaction = nullptr;
 
 	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_lastEval;
+	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_inSince;  // sent out but still in the room since
+	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_atDoorSince;  // follower waiting outside the door since
 	std::chrono::steady_clock::time_point                                 g_nextScan{};
 	std::unordered_set<std::string>                                       g_said;
 
@@ -124,21 +135,148 @@ namespace
 		return std::hypot(a.x - b.x, a.y - b.y);
 	}
 
+	// ---------------------------------------------------------------- per-room settings (Data\SKSE\Plugins\InnRoomPrivacy_Rooms.ini)
+	// One section per rented bed, named "<plugin of the bed>|<bed's ID in that plugin>", e.g. [Skyrim.esm|013D42].
+	// The mod writes what it measured into the section each time it measures that room (lines starting with "Measured"),
+	// so the file builds up a record of every rented room. Two settings can be set by hand to fix a room:
+	//   fMaxRadius = 0          how far the room may reach from the bed (0 = fMaxRoomRadius from InnRoomPrivacy.ini)
+	//   sDoor      =            the room door: empty = found by the mod, "none" = no door, or "<plugin>|<ID>"
+	//   sArea      =            the room as a box on the bed's floor, two opposite corners in game units: x1,y1,x2,y2
+	//                           (read in game with the console: getpos x / getpos y). When set it replaces the measurement:
+	//                           for rooms with missing walls, like the Bannered Mare.
+	constexpr auto kRoomsIni = L"Data\\SKSE\\Plugins\\InnRoomPrivacy_Rooms.ini";
+
+	struct RoomOverride
+	{
+		float       maxRadius = 0.0f;
+		std::string door;
+		bool        hasArea = false;
+		float       x1 = 0, y1 = 0, x2 = 0, y2 = 0;  // x1 <= x2, y1 <= y2
+	} g_roomOverride;
+
+	std::string FormKey(const RE::TESForm* a_form)
+	{
+		auto* file = a_form ? a_form->GetFile(0) : nullptr;
+		if (!file) {
+			return a_form ? std::format("runtime|{:08X}", a_form->GetFormID()) : "";
+		}
+		const auto local = a_form->GetFormID() & (file->IsLight() ? 0xFFFu : 0xFFFFFFu);
+		return std::format("{}|{:06X}", file->GetFilename(), local);
+	}
+
+	RE::TESObjectREFR* RefFromKey(const std::string& a_key)
+	{
+		const auto bar = a_key.find('|');
+		if (bar == std::string::npos) {
+			return nullptr;
+		}
+		const auto plugin = a_key.substr(0, bar);
+		std::uint32_t id = 0;
+		try {
+			id = static_cast<std::uint32_t>(std::stoul(a_key.substr(bar + 1), nullptr, 16));
+		} catch (...) {
+			return nullptr;
+		}
+		auto* dh = RE::TESDataHandler::GetSingleton();
+		auto* form = dh ? dh->LookupForm(id, plugin) : nullptr;
+		return form ? form->As<RE::TESObjectREFR>() : nullptr;
+	}
+
+	void LoadRoomOverride(RE::TESObjectREFR* a_bed)
+	{
+		g_roomOverride = {};
+		CSimpleIniA ini;
+		ini.SetUnicode();
+		if (ini.LoadFile(kRoomsIni) < 0) {
+			return;
+		}
+		const auto section = FormKey(a_bed);
+		g_roomOverride.maxRadius = std::clamp(static_cast<float>(ini.GetDoubleValue(section.c_str(), "fMaxRadius", 0.0)), 0.0f, 3000.0f);
+		g_roomOverride.door = ini.GetValue(section.c_str(), "sDoor", "");
+		if (std::string area = ini.GetValue(section.c_str(), "sArea", ""); !area.empty()) {
+			float v[4]{};
+			int   n = 0;
+			std::stringstream ss(area);
+			for (std::string part; n < 4 && std::getline(ss, part, ',');) {
+				try {
+					v[n++] = std::stof(part);
+				} catch (...) {
+					break;
+				}
+			}
+			if (n == 4) {
+				g_roomOverride.hasArea = true;
+				g_roomOverride.x1 = std::min(v[0], v[2]), g_roomOverride.x2 = std::max(v[0], v[2]);
+				g_roomOverride.y1 = std::min(v[1], v[3]), g_roomOverride.y2 = std::max(v[1], v[3]);
+			} else {
+				logger::warn("sArea '{}' for [{}] is not four numbers x1,y1,x2,y2: ignored", area, section);
+			}
+		}
+		if (g_roomOverride.maxRadius > 0.0f || !g_roomOverride.door.empty() || g_roomOverride.hasArea) {
+			logger::info("room settings for [{}]: max radius {}, door '{}', area {}", section, g_roomOverride.maxRadius, g_roomOverride.door,
+				g_roomOverride.hasArea ? std::format("x {:.0f} to {:.0f}, y {:.0f} to {:.0f}", g_roomOverride.x1, g_roomOverride.x2, g_roomOverride.y1, g_roomOverride.y2) : "measured");
+		}
+	}
+
+	float RoomLimit()
+	{
+		return g_roomOverride.maxRadius > 0.0f ? g_roomOverride.maxRadius : g_set.roomRadius;
+	}
+
+	void SaveRoomMeasurement(RE::TESObjectREFR* a_bed, const std::string& a_box, std::size_t a_squares, float a_farthest, RE::TESObjectREFR* a_door)
+	{
+		CSimpleIniA ini;
+		ini.SetUnicode();
+		ini.LoadFile(kRoomsIni);  // a missing file is fine: it is created
+		const auto  section = FormKey(a_bed);
+		auto*       cell = a_bed->GetParentCell();
+		const char* cellName = cell ? cell->GetFormEditorID() : "";
+		const char* ed = cellName && *cellName ? cellName : (cell ? cell->GetName() : "");
+		ini.SetValue(section.c_str(), "MeasuredCell", ed ? ed : "");
+		ini.SetValue(section.c_str(), "MeasuredSquares", std::to_string(a_squares).c_str());
+		ini.SetValue(section.c_str(), "MeasuredFarthest", std::format("{:.0f}", a_farthest).c_str());
+		ini.SetValue(section.c_str(), "MeasuredBox", a_box.c_str());
+		ini.SetValue(section.c_str(), "MeasuredDoor", a_door ? FormKey(a_door).c_str() : "none");
+		if (!ini.GetValue(section.c_str(), "fMaxRadius")) {
+			ini.SetValue(section.c_str(), "fMaxRadius", "0", "; 0 = use fMaxRoomRadius from InnRoomPrivacy.ini. sDoor: empty = automatic, none, or Plugin.esp|ID");
+		}
+		if (!ini.GetValue(section.c_str(), "sDoor")) {
+			ini.SetValue(section.c_str(), "sDoor", "");
+		}
+		if (!ini.GetValue(section.c_str(), "sArea")) {
+			ini.SetValue(section.c_str(), "sArea", "", "; empty = measured, or two opposite corners x1,y1,x2,y2 (console: getpos x / getpos y)");
+		}
+		if (ini.SaveFile(kRoomsIni) < 0) {
+			logger::warn("could not write InnRoomPrivacy_Rooms.ini");
+		}
+	}
+
 	// ---------------------------------------------------------------- the room's shape
-	// Rays go out flat from above the bed in kDirs directions; each stops at the first wall (line-of-sight collision).
-	// Four heights (knee to head), the longest one counts, so a table, a low ceiling beam, a wardrobe or a person standing
-	// in the room doesn't cut the room short.
-	// The room's own size is the 75th percentile of those distances (so one doorway or open side doesn't make the whole
-	// room huge), at least fMinRoomRadius and at most fMaxRoomRadius; in each direction the room ends at the wall or at
-	// that size, whichever is nearer.
-	constexpr int kDirs = 36;
+	// The room is found by walking its floor from the bed. The floor is a grid of kCell-unit squares; starting from the
+	// squares under the bed, the walk spreads to each neighbouring square when a short ray between the two square centres
+	// is free (both ways) at all three heights. Posts, tables and chairs are walked around; walls, low partitions and
+	// closed doors stop it. The room door is always treated as a wall, open or closed. Nothing farther than
+	// fMaxRoomRadius from the bed counts. Every square the walk reached is the room.
+	constexpr float kCell = 40.0f;
+	constexpr float kWalkHeights[] = { 90.0f, 140.0f, 190.0f };
+
 	struct RoomShape
 	{
-		RE::FormID   bed = 0;
-		RE::NiPoint3 center;
-		float        reach[kDirs]{};
-		float        size = 0.0f;
+		RE::FormID                       bed = 0;
+		RE::NiPoint3                     center;
+		std::unordered_set<std::int64_t> cells;
+		float                            size = 0.0f;  // farthest reached square from the bed
 	} g_room;
+
+	std::int64_t CellKey(int a_x, int a_y)
+	{
+		return (static_cast<std::int64_t>(a_x) << 32) ^ static_cast<std::uint32_t>(a_y);
+	}
+
+	int GridOf(float a_v, float a_origin)
+	{
+		return static_cast<int>(std::floor((a_v - a_origin) / kCell + 0.5f));
+	}
 
 	float RayFree(RE::bhkWorld* a_world, const RE::NiPoint3& a_from, const RE::NiPoint3& a_to)
 	{
@@ -158,6 +296,23 @@ namespace
 		return pick.rayOutput.HasHit() ? pick.rayOutput.hitFraction * len : len;
 	}
 
+	RE::TESObjectREFR* FindRoomDoor(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell);
+
+	// the room door, with the per-room setting applied
+	RE::TESObjectREFR* RoomDoor(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell)
+	{
+		if (g_roomOverride.door == "none") {
+			return nullptr;
+		}
+		if (!g_roomOverride.door.empty()) {
+			if (auto* d = RefFromKey(g_roomOverride.door)) {
+				return d;
+			}
+			logger::warn("sDoor '{}' is not a loaded reference: finding the door automatically", g_roomOverride.door);
+		}
+		return FindRoomDoor(a_bed, a_cell);
+	}
+
 	void MeasureRoom(RE::TESObjectREFR* a_bed)
 	{
 		auto*      cell = a_bed->GetParentCell();
@@ -166,71 +321,89 @@ namespace
 		g_room = {};
 		g_room.bed = a_bed->GetFormID();
 		g_room.center = bp;
-		const float maxR = g_set.roomRadius + 300.0f;
-		std::vector<float> all;
-		for (int i = 0; i < kDirs; ++i) {
-			const float ang = static_cast<float>(i) * 6.2831853f / kDirs;
-			float       best = 0.0f;
-			for (float h : { 60.0f, 100.0f, 150.0f, 200.0f }) {
-				const RE::NiPoint3 from{ bp.x, bp.y, bp.z + h };
-				const RE::NiPoint3 to{ bp.x + std::cos(ang) * maxR, bp.y + std::sin(ang) * maxR, bp.z + h };
-				best = std::max(best, RayFree(world, from, to));
-			}
-			g_room.reach[i] = best;
-			all.push_back(best);
-		}
-		std::sort(all.begin(), all.end());
-		g_room.size = std::clamp(all[(all.size() * 3) / 4], g_set.minRadius, g_set.roomRadius);
-		for (auto& r : g_room.reach) {
-			r = std::min(r, g_room.size);
-		}
-		std::string dirs;
-		for (int i = 0; i < kDirs; i += 3) {
-			dirs += std::format("{:.0f} ", g_room.reach[i]);
-		}
-		logger::info("room around bed {:08X}: size {:.0f}, walls every 30 deg: {}{}", g_room.bed, g_room.size, dirs,
-			world ? "" : "(no physics world: plain circle)");
-	}
 
-	// true when a wall (line-of-sight collision) stands between the bed and a_pos at every height
-	bool WallBetween(RE::TESObjectREFR* a_bed, const RE::NiPoint3& a_pos)
-	{
-		auto*      cell = a_bed->GetParentCell();
-		auto*      world = cell ? cell->GetbhkWorld() : nullptr;
-		const auto bp = a_bed->GetPosition();
-		if (!world) {
-			return false;
+		RE::NiPoint3 doorPos{};
+		LoadRoomOverride(a_bed);
+		auto*        door = cell ? RoomDoor(a_bed, cell) : nullptr;
+		if (door) {
+			doorPos = door->GetPosition();
 		}
-		for (float h : { 60.0f, 100.0f, 150.0f, 200.0f }) {
-			const RE::NiPoint3 from{ bp.x, bp.y, bp.z + h };
-			const RE::NiPoint3 to{ a_pos.x, a_pos.y, bp.z + h };
-			if (RayFree(world, from, to) >= FlatDist(bp, a_pos) - 60.0f) {
-				return false;
+		auto centre = [&](int x, int y) { return RE::NiPoint3{ bp.x + x * kCell, bp.y + y * kCell, bp.z }; };
+		auto onDoor = [&](const RE::NiPoint3& p) { return door && FlatDist(p, doorPos) < 90.0f; };
+		auto open = [&](const RE::NiPoint3& a, const RE::NiPoint3& b) {
+			if (!world) {
+				return true;
+			}
+			for (float h : kWalkHeights) {
+				const RE::NiPoint3 a2{ a.x, a.y, a.z + h }, b2{ b.x, b.y, b.z + h };
+				if (RayFree(world, a2, b2) < kCell - 2.0f || RayFree(world, b2, a2) < kCell - 2.0f) {
+					return false;
+				}
+			}
+			return true;
+		};
+
+		std::deque<std::pair<int, int>> todo;
+		for (int x = -3; x <= 3; ++x) {
+			for (int y = -3; y <= 3; ++y) {
+				const auto p = centre(x, y);
+				if (FlatDist(p, bp) <= 110.0f && !onDoor(p)) {
+					g_room.cells.insert(CellKey(x, y));
+					todo.emplace_back(x, y);
+				}
 			}
 		}
-		return true;
-	}
-
-	float RoomReachToward(const RE::NiPoint3& a_bed, const RE::NiPoint3& a_pos)
-	{
-		float ang = std::atan2(a_pos.y - a_bed.y, a_pos.x - a_bed.x);
-		if (ang < 0.0f) {
-			ang += 6.2831853f;
+		constexpr int step[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+		while (!todo.empty()) {
+			const auto [x, y] = todo.front();
+			todo.pop_front();
+			const auto here = centre(x, y);
+			for (const auto& st : step) {
+				const int  nx = x + st[0], ny = y + st[1];
+				const auto there = centre(nx, ny);
+				if (FlatDist(there, bp) > RoomLimit() || g_room.cells.contains(CellKey(nx, ny)) || onDoor(there)) {
+					continue;
+				}
+				if (open(here, there)) {
+					g_room.cells.insert(CellKey(nx, ny));
+					g_room.size = std::max(g_room.size, FlatDist(there, bp));
+					todo.emplace_back(nx, ny);
+				}
+			}
 		}
-		const float f = ang / 6.2831853f * kDirs;
-		const int   i0 = static_cast<int>(f) % kDirs;
-		const int   i1 = (i0 + 1) % kDirs;
-		return std::max(g_room.reach[i0], g_room.reach[i1]);  // the wider of the two neighbours: no gaps between rays
+		int minX = 0, maxX = 0, minY = 0, maxY = 0;
+		for (auto key : g_room.cells) {
+			const int x = static_cast<int>(key >> 32), y = static_cast<int>(static_cast<std::int32_t>(key & 0xFFFFFFFF));
+			minX = std::min(minX, x), maxX = std::max(maxX, x), minY = std::min(minY, y), maxY = std::max(maxY, y);
+		}
+		const auto box = std::format("x {:.0f} to {:.0f}, y {:.0f} to {:.0f}", bp.x + minX * kCell, bp.x + maxX * kCell, bp.y + minY * kCell, bp.y + maxY * kCell);
+		logger::info("room around bed {:08X} [{}]: {} floor squares of {:.0f} units ({}), farthest {:.0f} from the bed, door {}{}",
+			g_room.bed, FormKey(a_bed), g_room.cells.size(), kCell, box, g_room.size,
+			door ? std::format("{:08X} (a wall for the walk)", door->GetFormID()) : "none", world ? "" : " (no physics world: plain circle)");
+		SaveRoomMeasurement(a_bed, box, g_room.cells.size(), g_room.size, door);
 	}
 
-	// a_extra: added to the room edge (used to keep the waiting spot clear of the room)
+	// a_extra: the room counts this much bigger (used to keep the waiting spot clear of the room)
 	bool InRoom(const RE::NiPoint3& a_bed, const RE::NiPoint3& a_pos, float a_extra = 0.0f)
 	{
 		const float dz = a_pos.z - a_bed.z;
 		if (dz <= -g_set.floorBelow || dz >= g_set.floorAbove) {
 			return false;
 		}
-		return FlatDist(a_bed, a_pos) < RoomReachToward(a_bed, a_pos) + a_extra;
+		if (g_roomOverride.hasArea && g_room.bed) {
+			return a_pos.x >= g_roomOverride.x1 - a_extra && a_pos.x <= g_roomOverride.x2 + a_extra && a_pos.y >= g_roomOverride.y1 - a_extra &&
+			       a_pos.y <= g_roomOverride.y2 + a_extra;
+		}
+		const int gx = GridOf(a_pos.x, g_room.center.x), gy = GridOf(a_pos.y, g_room.center.y);
+		const int r = static_cast<int>(std::ceil(a_extra / kCell));
+		for (int x = -r; x <= r; ++x) {
+			for (int y = -r; y <= r; ++y) {
+				if (g_room.cells.contains(CellKey(gx + x, gy + y))) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	// ---------------------------------------------------------------- finding the rented bed
@@ -318,14 +491,40 @@ namespace
 		s = {};
 	}
 
-	void Evict(RE::Actor* a, float a_now)
+	std::string PackageText(RE::Actor* a)
+	{
+		auto* pkg = a->GetCurrentPackage();
+		if (!pkg) {
+			return "none";
+		}
+		const char* ed = pkg->GetFormEditorID();
+		return std::format("{:08X}{}{}", pkg->GetFormID(), ed && *ed ? " " : "", ed ? ed : "");
+	}
+
+	void Evict(RE::Actor* a, float a_now, bool a_moveNow)
 	{
 		const auto id = a->GetFormID();
 		const auto steady = std::chrono::steady_clock::now();
 		for (auto& s : g_st.slots) {
 			if (s.actor == id) {
 				s.until = a_now + g_set.keepAwayHours / 24.0f;  // came back in: the time starts again
-				if (auto it = g_lastEval.find(id); it == g_lastEval.end() || steady - it->second > 3s) {
+				auto [it, fresh] = g_inSince.try_emplace(id, steady);
+				if (a_moveNow || (!fresh && steady - it->second > 10s)) {
+					// sent out, but still in the room 10 seconds later: log what holds them, then move them to the waiting spot
+					auto furn = a->GetOccupiedFurniture().get();
+					logger::info("{:08X} {} {}: package {}, in evicted faction {}, furniture {:08X}, "
+								 "in combat {}, AI processing {}",
+						id, a->GetName(), a_moveNow ? "back inside the locked room (placed there while time passed)" : "still in the room 10 s after being sent out", PackageText(a), a->GetFactionRank(g_evicted, false) >= 0, furn ? furn->GetFormID() : 0,
+						a->IsInCombat(), a->GetActorRuntimeData().currentProcess ? "yes" : "no");
+					if (auto dest = g_quest->GetAliasedRef(0).get()) {
+						a->MoveTo(dest.get());
+						a->EvaluatePackage(true, false);
+						logger::info("moved {:08X} {} to the waiting spot {:08X}", id, a->GetName(), dest->GetFormID());
+					}
+					it->second = steady;
+					return;
+				}
+				if (auto le = g_lastEval.find(id); le == g_lastEval.end() || steady - le->second > 3s) {
 					a->AddToFaction(g_evicted, 0);
 					a->EvaluatePackage(true, false);
 					g_lastEval[id] = steady;
@@ -344,7 +543,18 @@ namespace
 			s.actor = id;
 			s.until = a_now + g_set.keepAwayHours / 24.0f;
 			g_lastEval[id] = steady;
-			logger::info("sent out {:08X} {} (slot {})", id, a->GetName(), i + 1);
+			g_inSince[id] = steady;
+			logger::info("sent out {:08X} {} (slot {}); package now {}", id, a->GetName(), i + 1, PackageText(a));
+			if (a_moveNow) {
+				// The door was locked, so they did not walk in: the game put them here while time passed (Sleep/Wait),
+				// following their own schedule. They go straight to the waiting spot instead of walking out past you.
+				if (auto dest = g_quest->GetAliasedRef(0).get()) {
+					a->MoveTo(dest.get());
+					a->EvaluatePackage(true, false);
+					logger::info("{:08X} {} was inside the locked room (placed there while time passed): moved to the waiting spot {:08X}",
+						id, a->GetName(), dest->GetFormID());
+				}
+			}
 			return;
 		}
 		logger::warn("all {} slots in use, {:08X} {} not sent out", kSlots, id, a->GetName());
@@ -361,11 +571,7 @@ namespace
 		if (dz <= -g_set.floorBelow || dz >= g_set.floorAbove) {
 			return true;
 		}
-		const float d = FlatDist(bp, p);
-		if (d > g_set.roomRadius + g_set.seatMargin) {
-			return true;
-		}
-		return d > g_room.size + g_set.seatMargin && WallBetween(a_bed, p);
+		return !InRoom(bp, p, g_set.seatMargin);  // not in the room, and not within fSeatMargin of it
 	}
 
 	void EnsureDest(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell)
@@ -413,8 +619,8 @@ namespace
 		auto* pick = seat ? seat : anyFurn ? anyFurn : exitDoor;
 		if (pick) {
 			g_quest->ForceRefIntoAlias(0, pick);
-			logger::info("waiting spot: {:08X} {} ({:.0f} units from the bed)", pick->GetFormID(), pick->GetBaseObject()->GetName(),
-				pick->GetPosition().GetDistance(bedPos));
+			logger::info("waiting spot: {:08X} {} ({:.0f} units from the bed, outside the room)", pick->GetFormID(),
+				pick->GetBaseObject()->GetName(), pick->GetPosition().GetDistance(bedPos));
 			// everyone already sent out walks to the new spot
 			for (auto& sl : g_st.slots) {
 				if (auto* a = sl.actor ? RE::TESForm::LookupByID<RE::Actor>(sl.actor) : nullptr) {
@@ -434,7 +640,9 @@ namespace
 		return furn && furn->furnFlags.any(RE::TESFurniture::ActiveMarker::kCanSleep);
 	}
 
-	// An inner door (no load door) on the bed's floor, near the bed, and closer to this bed than to any other bed.
+	// An inner door (no load door) on the bed's floor, within fMaxRoomRadius of the bed, and closer to this bed than to any
+	// other bed. Measured straight from the bed, not through the room's shape: a post in the room can make the measured
+	// edge fall short of the door.
 	RE::TESObjectREFR* FindRoomDoor(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell)
 	{
 		const auto                      bedPos = a_bed->GetPosition();
@@ -446,7 +654,7 @@ namespace
 			auto* base = r->GetBaseObject();
 			if (base && base->Is(RE::FormType::Door) && !r->extraList.HasType(RE::ExtraDataType::kTeleport)) {
 				const auto p = r->GetPosition();
-				if (std::abs(p.z - bedPos.z) < 150.0f && FlatDist(p, bedPos) < g_room.size + 200.0f) {
+				if (std::abs(p.z - bedPos.z) < 150.0f && FlatDist(p, bedPos) < RoomLimit()) {
 					doors.push_back(r);
 				}
 			} else if (r != a_bed && IsBed(r)) {
@@ -504,7 +712,11 @@ namespace
 		a_door->AddLockChange();
 		if (!ds.lockedByUs) {
 			ds.lockedByUs = true;
-			Notify("Inn Room Privacy: the room door is locked behind them.");
+			logger::info("room door closed and locked");
+			if (!ds.notified) {
+				ds.notified = true;
+				Notify("Inn Room Privacy: the room door is locked.");
+			}
 		}
 	}
 
@@ -533,6 +745,8 @@ namespace
 		ds = {};
 	}
 
+	void ReleaseAllGuests();
+
 	void EndRental(const char* a_why)
 	{
 		for (auto& s : g_st.slots) {
@@ -541,6 +755,7 @@ namespace
 			}
 		}
 		RestoreDoor();
+		ReleaseAllGuests();
 		if (g_st.active) {
 			Notify("Inn Room Privacy: your room rental is over.");
 		}
@@ -560,6 +775,168 @@ namespace
 		}
 	}
 
+	// ---------------------------------------------------------------- followers stay in the room
+	// While you are in the room and not at its door, your followers are kept in it: each gets IRP_GuestPackage, a sandbox
+	// around alias "Seat" (the chair in the room farthest from the bed; the bed itself when the room has no chair), so
+	// they sit there or stay near it instead of standing at your bed or wandering out. A follower driven by another
+	// mod's own package (Sleep In Bed sending her to bed, or to close the door) is left alone. Everyone is released
+	// when you walk to the door or leave the room.
+	// Only a sleep package counts as another mod taking a follower over (Sleep In Bed sending her to bed).
+	// 1.0.18 and before also counted every package made in game: the game's own "movement blocked" package (a follower
+	// outside the locked door who can't get in) and CHIM's short packages. Each time, she was let go: Herika stayed
+	// outside, and Willow, let go, followed Nether's Follower Framework's package out of the room. A made-in-game package
+	// runs ahead of ours anyway, and when it ends she goes back to our package by herself, so there is no need to let go.
+	bool DrivenByOtherMod(RE::Actor* a)
+	{
+		auto* pkg = a->GetCurrentPackage();
+		return pkg && pkg->packData.packType == RE::PACKAGE_TYPE::kSleep;
+	}
+
+	bool MovementBlocked(RE::Actor* a)
+	{
+		auto* pkg = a->GetCurrentPackage();
+		return pkg && pkg->packData.packType == RE::PACKAGE_TYPE::kMovementBlocked;
+	}
+
+	bool IsBed(RE::TESObjectREFR* r);
+
+	// lying down, or getting into or out of a bed
+	bool InBed(RE::Actor* a)
+	{
+		const auto state = a->AsActorState()->GetSitSleepState();
+		if (state == RE::SIT_SLEEP_STATE::kNormal) {
+			return false;
+		}
+		// Sit/sleep states 1-4 are sitting, 5-8 are sleeping. A follower sitting down in the room's chair has no
+		// furniture yet for a moment; that counted as "in bed" and she was let go for good (Willow, then gone after a sleep).
+		auto furn = a->GetOccupiedFurniture().get();
+		if (!furn) {
+			return state >= RE::SIT_SLEEP_STATE::kWantToSleep;
+		}
+		return IsBed(furn.get());
+	}
+
+	// followers another mod took over (Sleep In Bed, CHIM, a follower framework): left alone
+	std::unordered_set<RE::FormID> g_handsOff;
+	// ...and for a while after that mod's package ends. CHIM and Nether's Follower Framework hand out short packages
+	// every few seconds; grabbing the follower back each time they ended made her flip between the two every 1-3 s
+	// (Herika, Inigo: 28 switches in two minutes), each time re-running her AI and unlocking the door "for a follower
+	// coming in". Now she is grabbed back only after 30 s with no other mod's package.
+	constexpr auto                                                        kHandsOffHold = std::chrono::seconds(30);
+	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_handsOffUntil;
+
+	void PickSeat(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell)
+	{
+		const auto         bedPos = a_bed->GetPosition();
+		RE::TESObjectREFR* seat = nullptr;
+		float              best = -1.0f;
+		a_cell->ForEachReference([&](RE::TESObjectREFR* r) {
+			auto* base = r && !r->IsDisabled() && r != a_bed ? r->GetBaseObject() : nullptr;
+			auto* furn = base ? base->As<RE::TESFurniture>() : nullptr;
+			if (furn && furn->furnFlags.any(RE::TESFurniture::ActiveMarker::kCanSit) && !furn->furnFlags.any(RE::TESFurniture::ActiveMarker::kCanSleep) &&
+				InRoom(bedPos, r->GetPosition())) {
+				const float d = FlatDist(bedPos, r->GetPosition());
+				if (d > best) {
+					best = d;
+					seat = r;
+				}
+			}
+			return RE::BSContainer::ForEachResult::kContinue;
+		});
+		g_quest->ForceRefIntoAlias(kSeatAlias, seat ? seat : a_bed);
+		if (seat) {
+			logger::info("followers wait at {:08X} {} in the room ({:.0f} units from the bed)", seat->GetFormID(), seat->GetBaseObject()->GetName(), best);
+		} else {
+			logger::info("no chair in the room: followers wait near the bed");
+		}
+	}
+
+	void ReleaseGuest(RE::Actor* a, bool a_evaluate, const char* a_why)
+	{
+		a->RemoveFromFaction(g_guestFaction);
+		if (a_evaluate) {
+			a->EvaluatePackage(true, false);
+		}
+		logger::info("follower {:08X} {} no longer kept in the room ({})", a->GetFormID(), a->GetName(), a_why);
+	}
+
+	void UpdateGuests(const std::vector<RE::Actor*>& a_followers, bool a_keep)
+	{
+		// Followers in a bed, or on Sleep In Bed's way to one, are never touched: re-running their AI pulls them out
+		// of bed. Every other follower is kept in the room also while you lie in bed: when you sleep, the game puts
+		// each NPC where her package wants her for the new time, and Nether's Follower Framework's package
+		// (nwsFollowerBoxPackPKG, anywhere within 2048 units) put Willow outside the room.
+		// Who is hands-off is decided again every half second, so a follower who leaves a bed is kept again.
+		g_handsOff.clear();
+		std::unordered_set<RE::FormID> want;
+		const auto                     now = std::chrono::steady_clock::now();
+		if (a_keep) {
+			for (auto* f : a_followers) {
+				const auto id = f->GetFormID();
+				if (DrivenByOtherMod(f) || InBed(f)) {
+					g_handsOffUntil[id] = now + kHandsOffHold;
+					g_handsOff.insert(id);
+				} else if (auto it = g_handsOffUntil.find(id); it != g_handsOffUntil.end()) {
+					// 1.0.17 also grabbed her back at once when she stood outside the room; the other mods' packages put her
+					// just outside it (the room's own chair is outside the room's area box), so the switching went on.
+					if (now < it->second) {
+						g_handsOff.insert(id);  // other mod's package just ended: leave her be for now
+					} else {
+						g_handsOffUntil.erase(it);
+					}
+				}
+				if (!g_handsOff.contains(id)) {
+					want.insert(id);
+				}
+			}
+		} else {
+			g_handsOffUntil.clear();
+		}
+		std::unordered_set<RE::FormID> have;
+		std::vector<std::uint32_t>     freeAliases;
+		for (std::uint32_t i = 0; i < kGuests; ++i) {
+			const std::uint32_t alias = kGuestFirst + i;
+			auto                ref = g_quest->GetAliasedRef(alias).get();
+			auto*               a = ref ? ref->As<RE::Actor>() : nullptr;
+			if (a && a->GetFactionRank(g_guestFaction, false) >= 0) {
+				if (want.contains(a->GetFormID())) {
+					have.insert(a->GetFormID());
+					continue;
+				}
+				const bool other = g_handsOff.contains(a->GetFormID());
+				ReleaseGuest(a, !other && !InBed(a), other ? "another mod's package took over, or she is in bed" : "you are at the door or out of the room");
+			}
+			freeAliases.push_back(alias);
+		}
+		for (auto* f : a_followers) {
+			if (!want.contains(f->GetFormID()) || have.contains(f->GetFormID())) {
+				continue;
+			}
+			if (freeAliases.empty()) {
+				break;
+			}
+			const auto alias = freeAliases.back();
+			freeAliases.pop_back();
+			g_quest->ForceRefIntoAlias(alias, f);
+			f->AddToFaction(g_guestFaction, 0);
+			f->EvaluatePackage(true, false);
+			logger::info("follower {:08X} {} kept in the room; package now {}", f->GetFormID(), f->GetName(), PackageText(f));
+		}
+	}
+
+	void ReleaseAllGuests()
+	{
+		if (!g_quest || !g_guestFaction) {
+			return;
+		}
+		for (std::uint32_t i = 0; i < kGuests; ++i) {
+			auto ref = g_quest->GetAliasedRef(kGuestFirst + i).get();
+			if (auto* a = ref ? ref->As<RE::Actor>() : nullptr; a && a->GetFactionRank(g_guestFaction, false) >= 0) {
+				ReleaseGuest(a, true, "rental over");
+			}
+		}
+	}
+
 	// ---------------------------------------------------------------- every half second
 	void Tick()
 	{
@@ -568,6 +945,12 @@ namespace
 		}
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		if (!pc || !pc->Is3DLoaded()) {
+			return;
+		}
+		if (g_restartQuest && g_quest->IsRunning()) {
+			g_restartQuest = false;
+			g_quest->Stop();
+			logger::info("quest restarted once: this save is from before 1.0.8 and its quest lacked the new aliases");
 			return;
 		}
 		if (!g_quest->IsRunning()) {
@@ -580,9 +963,10 @@ namespace
 		std::scoped_lock lk(g_lock);
 		const float now = Now();
 
-		// time is up for someone
+		// time is up for someone - never while the room is still yours: released NPCs walked (or were placed by the
+		// next Sleep/Wait) straight back into the room. Everyone is released when the rent ends (EndRental).
 		for (auto& s : g_st.slots) {
-			if (s.actor && now >= s.until) {
+			if (s.actor && now >= s.until && !g_st.active) {
 				Release(s);
 			}
 		}
@@ -619,6 +1003,7 @@ namespace
 		const auto bedPos = bed->GetPosition();
 		if (g_room.bed != bed->GetFormID()) {
 			MeasureRoom(bed);
+			PickSeat(bed, cell);
 		}
 		const bool playerIn = InRoom(bedPos, pc->GetPosition());
 		if (!g_st.active) {
@@ -637,18 +1022,23 @@ namespace
 			door = g_st.door.door ? RE::TESForm::LookupByID<RE::TESObjectREFR>(g_st.door.door) : nullptr;
 			if (!door) {
 				g_st.door = {};
-				door = FindRoomDoor(bed, cell);
+				door = RoomDoor(bed, cell);
 				if (door) {
 					g_st.door.door = door->GetFormID();
 					logger::info("room door {:08X}", g_st.door.door);
 				}
 			}
 		}
+		// The door opens only for: you, a follower outside who is coming in, or a stranger still inside who has to get out.
+		// Followers inside stay inside (the locked door keeps them in) until you walk to the door yourself.
 		const auto doorPos = door ? door->GetPosition() : RE::NiPoint3{};
-		bool       someoneNearDoor = door && pc->GetPosition().GetDistance(doorPos) < g_set.unlockDistance;
-		bool       strangerIn = false, followerOut = false;
+		const bool playerNearDoor = door && pc->GetPosition().GetDistance(doorPos) < g_set.unlockDistance;
+		bool       followerComingIn = false;
+		bool       strangerIn = false;
+		std::unordered_set<RE::FormID> followersAtDoor;
 
 		std::vector<RE::Actor*> toEvict;
+		std::vector<RE::Actor*> followers;
 		cell->ForEachReference([&](RE::TESObjectREFR* r) {
 			auto* a = r ? r->As<RE::Actor>() : nullptr;
 			if (!a || a == pc || a->IsDisabled() || a->IsDead() || !a->Is3DLoaded()) {
@@ -657,14 +1047,25 @@ namespace
 			const auto pos = a->GetPosition();
 			const bool in = InRoom(bedPos, pos);
 			if (IsFollower(a, pc)) {
+				followers.push_back(a);
 				if (in) {
 					Why(a, "follower - stays");
-				}
-				if (!in) {
-					followerOut = true;
-				}
-				if (door && pos.GetDistance(doorPos) < g_set.unlockDistance) {
-					someoneNearDoor = true;
+				} else if (door && (DrivenByOtherMod(a) || (g_guestFaction && a->GetFactionRank(g_guestFaction, false) >= 0) || MovementBlocked(a)) &&
+						   pos.GetDistance(doorPos) < g_set.unlockDistance * 2.0f) {
+					// also a follower we keep in the room who is still outside, or one the locked door blocks:
+					// the door opens for her while she is there
+					// a follower outside on her way to bed (Sleep In Bed's package): the door opens for her as long as
+					// she is there, from twice as far, with no time limit
+					followerComingIn = true;
+					followersAtDoor.insert(a->GetFormID());
+				} else if (door && pos.GetDistance(doorPos) < g_set.unlockDistance) {
+					// the door opens for a follower outside for 8 seconds; one who just stands there after that is not
+					// let in again until they walk away from the door and come back
+					auto [it, fresh] = g_atDoorSince.try_emplace(a->GetFormID(), std::chrono::steady_clock::now());
+					if (std::chrono::steady_clock::now() - it->second < 8s) {
+						followerComingIn = true;
+					}
+					followersAtDoor.insert(a->GetFormID());
 				}
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
@@ -677,24 +1078,49 @@ namespace
 				Why(a, "lying in another bed outside the room");
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
-			strangerIn = true;
+			if (!g_st.door.lockedByUs) {
+				strangerIn = true;  // walking out: the door opens for them
+			}
 			if (a->IsInCombat()) {
+				strangerIn = true;
 				Why(a, "in combat - left alone");
 			} else {
 				toEvict.push_back(a);
 			}
 			return RE::BSContainer::ForEachResult::kContinue;
 		});
+		std::erase_if(g_atDoorSince, [&](const auto& e) { return !followersAtDoor.contains(e.first); });
+		for (auto it = g_inSince.begin(); it != g_inSince.end();) {
+			const bool still = std::ranges::any_of(toEvict, [&](RE::Actor* a) { return a->GetFormID() == it->first; });
+			it = still ? std::next(it) : g_inSince.erase(it);
+		}
+		const bool doorWasLocked = g_st.door.lockedByUs;
 		for (auto* a : toEvict) {
-			Evict(a, now);
+			Evict(a, now, doorWasLocked);
 		}
 
+		// Nether's Follower Framework "Follower Tavern" sends followers to the serving wench for a drink (package
+		// nwsFollowerTavernTravel). In your rented room that pulled Herika out of bed and to the locked door. While you
+		// are in your room it is stopped; NFF starts it again in the next inn.
+		// (IsEnabled, not IsRunning: CommonLib's IsRunning is also true for a quest that is stopped)
+		if (g_nffTavern && playerIn && g_nffTavern->IsEnabled()) {
+			g_nffTavern->Stop();
+			logger::info("Nether's Follower Framework tavern quest stopped: it sends followers out of your room to the serving wench");
+		}
+
+		// Followers are kept in the room only while you are calm: with your weapon out or in combat they are released at
+		// once, so their own follower AI takes over again (they draw their weapons with you and fight).
+		const bool playerReady = pc->AsActorState()->IsWeaponDrawn() || pc->IsInCombat();
+		UpdateGuests(followers, playerIn && !playerNearDoor && !playerReady);
+
 		if (door) {
+			const bool letThrough = playerNearDoor || followerComingIn || strangerIn;
 			if (g_st.door.lockedByUs) {
-				if (someoneNearDoor) {
+				if (letThrough) {
 					UnlockDoor(door);
+					logger::info("room door unlocked for {}", playerNearDoor ? "you" : followerComingIn ? "a follower coming in" : "a stranger leaving");
 				}
-			} else if (playerIn && !someoneNearDoor && !strangerIn && !followerOut) {
+			} else if (playerIn && !letThrough) {
 				LockDoor(door);
 			}
 		}
@@ -702,6 +1128,8 @@ namespace
 
 	// ---------------------------------------------------------------- the co-save
 	constexpr std::uint32_t kRecord = 'ROOM';
+	constexpr std::uint32_t kQuestRecord = 'QVER';
+	constexpr std::uint32_t kQuestLayout = 2;  // 2 = quest with Seat and Guest aliases (1.0.8)
 	constexpr std::uint32_t kRecordVersion = 1;
 
 	void OnSave(SKSE::SerializationInterface* a_intfc)
@@ -724,6 +1152,9 @@ namespace
 		a_intfc->WriteRecordData(d.locked);
 		a_intfc->WriteRecordData(d.key);
 		a_intfc->WriteRecordData(d.lockedByUs);
+		if (a_intfc->OpenRecord(kQuestRecord, 1)) {
+			a_intfc->WriteRecordData(kQuestLayout);
+		}
 	}
 
 	RE::FormID Resolve(SKSE::SerializationInterface* a_intfc, RE::FormID a_id)
@@ -737,10 +1168,19 @@ namespace
 		std::scoped_lock lk(g_lock);
 		g_st = {};
 		g_lastEval.clear();
+		g_inSince.clear();
+		g_atDoorSince.clear();
 		g_room = {};
 		g_said.clear();
 		std::uint32_t type, version, length;
+		g_restartQuest = true;
 		while (a_intfc->GetNextRecordInfo(type, version, length)) {
+			if (type == kQuestRecord) {
+				std::uint32_t layout = 0;
+				a_intfc->ReadRecordData(layout);
+				g_restartQuest = layout < kQuestLayout;
+				continue;
+			}
 			if (type != kRecord || version != kRecordVersion) {
 				continue;
 			}
@@ -771,6 +1211,8 @@ namespace
 		std::scoped_lock lk(g_lock);
 		g_st = {};
 		g_lastEval.clear();
+		g_inSince.clear();
+		g_atDoorSince.clear();
 		g_room = {};
 		g_said.clear();
 	}
@@ -797,9 +1239,12 @@ namespace
 				g_evicted = dh ? dh->LookupForm<RE::TESFaction>(0x800, kPlugin) : nullptr;
 				g_quest = dh ? dh->LookupForm<RE::TESQuest>(0x801, kPlugin) : nullptr;
 				g_followerFaction = RE::TESForm::LookupByID<RE::TESFaction>(kCurrentFollowerFaction);
-				if (!g_evicted || !g_quest) {
-					logger::error("{} is not active - Inn Room Privacy does nothing", kPlugin);
-					RE::DebugMessageBox("Inn Room Privacy: InnRoomPrivacy.esp is missing or not enabled.");
+				g_nffTavern = dh ? dh->LookupForm<RE::TESQuest>(0x0FAC6E, "nwsFollowerFramework.esp") : nullptr;
+				logger::info("Nether's Follower Framework tavern quest: {}", g_nffTavern ? "found" : "not installed");
+				g_guestFaction = dh ? dh->LookupForm<RE::TESFaction>(0x803, kPlugin) : nullptr;
+				if (!g_evicted || !g_quest || !g_guestFaction) {
+					logger::error("{} is not active or is an old version - Inn Room Privacy does nothing", kPlugin);
+					RE::DebugMessageBox("Inn Room Privacy: InnRoomPrivacy.esp is missing, not enabled, or an old version.");
 					return;
 				}
 				logger::info("ready: faction {:08X}, quest {:08X}", g_evicted->GetFormID(), g_quest->GetFormID());
@@ -822,7 +1267,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 1.0.2 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 1.0.19 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
