@@ -7,8 +7,8 @@ name: Upload to Nexus Mods
 #
 # Needs, in the "nexus" environment (Settings -> Environments -> nexus):
 #   secret   NEXUSMODS_API_KEY  - personal API key from nexusmods.com/settings/api-keys
-#   variable NEXUSMODS_FILE_ID  - "File ID" of the main file (Files tab -> Advanced -> API)
-#   variable NEXUSMODS_MOD_ID   - "Unique Mod ID" (same dialog)
+#   variable NEXUSMODS_FILE_ID  - optional; default 8511804 (main file "Do Not Disturb - Inn Room Privacy")
+#   variable NEXUSMODS_MOD_ID   - optional; default 7318624474018 (Unique Mod ID)
 # Until those exist the run stops early with a notice (the first upload of a new mod page is done on the website).
 
 on:
@@ -48,8 +48,8 @@ jobs:
           IN_VERSION: ${{ inputs.version }}
           IN_CHANGELOG: ${{ inputs.changelog }}
           HAS_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
-          FILE_ID: ${{ vars.NEXUSMODS_FILE_ID }}
-          MOD_ID: ${{ vars.NEXUSMODS_MOD_ID }}
+          FILE_ID: ${{ vars.NEXUSMODS_FILE_ID || '8511804' }}
+          MOD_ID: ${{ vars.NEXUSMODS_MOD_ID || '7318624474018' }}
         run: |
           if [ -n "$IN_VERSION" ]; then
             version="$IN_VERSION"; text="$(printf '%s\n' "$IN_CHANGELOG" | sed 's/ | /\n/g')"
@@ -102,10 +102,10 @@ jobs:
         uses: Nexus-Mods/upload-action@main
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
-          file_id: ${{ vars.NEXUSMODS_FILE_ID }}
+          file_id: ${{ vars.NEXUSMODS_FILE_ID || '8511804' }}
           filename: InnRoomPrivacy.zip
           display_name: Do Not Disturb - Inn Room Privacy
           version: ${{ steps.in.outputs.version }}
-          mod_id: ${{ vars.NEXUSMODS_MOD_ID }}
+          mod_id: ${{ vars.NEXUSMODS_MOD_ID || '7318624474018' }}
           changelog: ${{ steps.in.outputs.text }}
           update_mod_version: true
