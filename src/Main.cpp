@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 3, 0, 0, 0 },
+	.Version = REL::Version{ 4, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -97,6 +97,8 @@ namespace
 		bool         locked = false;
 		RE::FormID   key = 0;
 		bool         lockedByUs = false;
+		bool         ownerSaved = false;  // the door's own owner below is valid; the door belongs to you while rented
+		RE::FormID   owner = 0;           // the door's own owner (0 = none on the door: the cell's owner counts)
 		bool         notified = false;  // runtime only
 	};
 	struct State
@@ -698,6 +700,19 @@ namespace
 		if (ds.locked && !ds.lockedByUs) {
 			return;  // the game already keeps it locked: leave it alone
 		}
+		// The inn's own people own the room door (through the cell's owner) and the game lets owners through a door
+		// locked by key. While the room is rented the door belongs to you, so they no longer count as its owners.
+		if (!ds.ownerSaved) {
+			auto* own = a_door->extraList.GetOwner();
+			ds.owner = own ? own->GetFormID() : 0;
+			ds.ownerSaved = true;
+			auto* cellOwner = a_door->GetParentCell() ? a_door->GetParentCell()->GetOwner() : nullptr;
+			if (auto* pcBase = RE::PlayerCharacter::GetSingleton()->GetActorBase()) {
+				a_door->extraList.SetOwner(pcBase);
+			}
+			logger::info("room door now belongs to you (its own owner {:08X} {}, the inn's owner {:08X} {})", ds.owner,
+				own ? own->GetName() : "none", cellOwner ? cellOwner->GetFormID() : 0, cellOwner ? cellOwner->GetName() : "none");
+		}
 		if (!lock) {
 			lock = a_door->AddLock();
 			if (!lock) {
@@ -733,6 +748,16 @@ namespace
 	void RestoreDoor()
 	{
 		auto& ds = g_st.door;
+		if (ds.ownerSaved) {
+			if (auto* door = RE::TESForm::LookupByID<RE::TESObjectREFR>(ds.door)) {
+				if (ds.owner) {
+					door->extraList.SetOwner(RE::TESForm::LookupByID(ds.owner));
+				} else {
+					door->extraList.RemoveByType(RE::ExtraDataType::kOwnership);
+				}
+				logger::info("room door given back to its owner {:08X}", ds.owner);
+			}
+		}
 		if (ds.saved) {
 			if (auto* door = RE::TESForm::LookupByID<RE::TESObjectREFR>(ds.door)) {
 				if (auto* lock = door->GetLock()) {
@@ -744,6 +769,34 @@ namespace
 			}
 		}
 		ds = {};
+	}
+
+	// Who came through the locked door: every NPC near it, whether the game counts them as the door's owner, and what
+	// they are doing. Logged when the door is found open while locked, or a stranger is found inside it.
+	void LogAtDoor(RE::TESObjectREFR* a_door, const char* a_what)
+	{
+		auto* cell = a_door->GetParentCell();
+		auto* own = a_door->GetOwner();
+		auto* lock = a_door->GetLock();
+		logger::info("{}: door {:08X} owner {:08X} {}, lock {} level {}", a_what, a_door->GetFormID(), own ? own->GetFormID() : 0,
+			own ? own->GetName() : "none", lock && lock->IsLocked() ? "locked" : "unlocked", lock ? static_cast<int>(lock->baseLevel) : -1);
+		if (!cell) {
+			return;
+		}
+		const auto dp = a_door->GetPosition();
+		auto*      pc = RE::PlayerCharacter::GetSingleton();
+		cell->ForEachReference([&](RE::TESObjectREFR* r) {
+			auto* a = r ? r->As<RE::Actor>() : nullptr;
+			if (!a || a == pc || a->IsDead()) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			const float d = a->GetPosition().GetDistance(dp);
+			if (d < 400.0f) {
+				logger::info("   {:08X} {}: {:.0f} units from the door, owner of the door {}, follower {}, package {}", a->GetFormID(),
+					a->GetName(), d, a_door->IsAnOwner(a, true, false), IsFollower(a, pc), PackageText(a));
+			}
+			return RE::BSContainer::ForEachResult::kContinue;
+		});
 	}
 
 	void ReleaseAllGuests();
@@ -1096,6 +1149,13 @@ namespace
 			it = still ? std::next(it) : g_inSince.erase(it);
 		}
 		const bool doorWasLocked = g_st.door.lockedByUs;
+		if (doorWasLocked && door) {
+			for (auto* a : toEvict) {
+				if (!std::ranges::any_of(g_st.slots, [&](const Slot& sl) { return sl.actor == a->GetFormID(); })) {
+					LogAtDoor(door, std::format("{:08X} {} found inside the locked room", a->GetFormID(), a->GetName()).c_str());
+				}
+			}
+		}
 		for (auto* a : toEvict) {
 			Evict(a, now, doorWasLocked);
 		}
@@ -1129,6 +1189,7 @@ namespace
 					// Only a door that is open or opening: while it is closing (its close animation) it is left alone,
 					// or each check would start the close animation over again (version 2 did, non-stop).
 					g_lastDoorClose = std::chrono::steady_clock::now();
+					LogAtDoor(door, "room door open while locked");
 					RE::BGSOpenCloseForm::SetOpenState(door, false, false);
 					logger::info("room door found {} while locked (someone came through it): closed again",
 						state == RE::BGSOpenCloseForm::OPEN_STATE::kOpen ? "open" : "opening");
@@ -1143,7 +1204,7 @@ namespace
 	constexpr std::uint32_t kRecord = 'ROOM';
 	constexpr std::uint32_t kQuestRecord = 'QVER';
 	constexpr std::uint32_t kQuestLayout = 2;  // 2 = quest with Seat and Guest aliases (1.0.8)
-	constexpr std::uint32_t kRecordVersion = 1;
+	constexpr std::uint32_t kRecordVersion = 2;  // 2 = the door's own owner (version 4)
 
 	void OnSave(SKSE::SerializationInterface* a_intfc)
 	{
@@ -1165,6 +1226,8 @@ namespace
 		a_intfc->WriteRecordData(d.locked);
 		a_intfc->WriteRecordData(d.key);
 		a_intfc->WriteRecordData(d.lockedByUs);
+		a_intfc->WriteRecordData(d.ownerSaved);
+		a_intfc->WriteRecordData(d.owner);
 		if (a_intfc->OpenRecord(kQuestRecord, 1)) {
 			a_intfc->WriteRecordData(kQuestLayout);
 		}
@@ -1194,7 +1257,7 @@ namespace
 				g_restartQuest = layout < kQuestLayout;
 				continue;
 			}
-			if (type != kRecord || version != kRecordVersion) {
+			if (type != kRecord || version < 1 || version > kRecordVersion) {
 				continue;
 			}
 			a_intfc->ReadRecordData(g_st.bed);
@@ -1213,6 +1276,11 @@ namespace
 			a_intfc->ReadRecordData(d.locked);
 			a_intfc->ReadRecordData(d.key);
 			a_intfc->ReadRecordData(d.lockedByUs);
+			if (version >= 2) {
+				a_intfc->ReadRecordData(d.ownerSaved);
+				a_intfc->ReadRecordData(d.owner);
+				d.owner = Resolve(a_intfc, d.owner);
+			}
 			d.door = Resolve(a_intfc, d.door);
 			d.key = Resolve(a_intfc, d.key);
 		}
@@ -1280,7 +1348,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 3 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 4 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');

@@ -1,0 +1,2 @@
+Strangers walking through the locked room door: the inn's own people own the door, and the game lets owners through a door locked by key. While the room is rented the door now belongs to you, and is given back when the rent runs out.
+New log lines: when someone still gets in, the log lists everyone near the door, whether the game counts them as its owner, and what they are doing.
