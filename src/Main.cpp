@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 0, 19, 0 },
+	.Version = REL::Version{ 2, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -1119,6 +1119,12 @@ namespace
 				if (letThrough) {
 					UnlockDoor(door);
 					logger::info("room door unlocked for {}", playerNearDoor ? "you" : followerComingIn ? "a follower coming in" : "a stranger leaving");
+				} else if (RE::BGSOpenCloseForm::GetOpenState(door) != RE::BGSOpenCloseForm::OPEN_STATE::kClosed) {
+					// Locked, but open: an NPC whose schedule takes them into the room opened it anyway (the game lets
+					// some NPCs through locked doors, for example the inn's own people), and was then sent out or moved
+					// to the waiting spot. Nobody shut it behind them, so it is closed again here.
+					RE::BGSOpenCloseForm::SetOpenState(door, false, false);
+					logger::info("room door found open while locked (someone came through it): closed again");
 				}
 			} else if (playerIn && !letThrough) {
 				LockDoor(door);
@@ -1267,7 +1273,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 1.0.19 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 2 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');

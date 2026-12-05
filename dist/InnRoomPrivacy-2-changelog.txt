@@ -1,0 +1,1 @@
+Fixed: the room door was left wide open after a stranger came through it while it was locked (they were then sent out or moved to the waiting spot). The door is now closed again right away.
