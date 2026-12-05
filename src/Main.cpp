@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 2, 0, 0, 0 },
+	.Version = REL::Version{ 3, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -121,6 +121,7 @@ namespace
 	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_lastEval;
 	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_inSince;  // sent out but still in the room since
 	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_atDoorSince;  // follower waiting outside the door since
+	std::chrono::steady_clock::time_point g_lastDoorClose{};  // last time a locked door found open was closed again
 	std::chrono::steady_clock::time_point                                 g_nextScan{};
 	std::unordered_set<std::string>                                       g_said;
 
@@ -1119,12 +1120,18 @@ namespace
 				if (letThrough) {
 					UnlockDoor(door);
 					logger::info("room door unlocked for {}", playerNearDoor ? "you" : followerComingIn ? "a follower coming in" : "a stranger leaving");
-				} else if (RE::BGSOpenCloseForm::GetOpenState(door) != RE::BGSOpenCloseForm::OPEN_STATE::kClosed) {
+				} else if (const auto state = RE::BGSOpenCloseForm::GetOpenState(door);
+						   (state == RE::BGSOpenCloseForm::OPEN_STATE::kOpen || state == RE::BGSOpenCloseForm::OPEN_STATE::kOpening) &&
+						   std::chrono::steady_clock::now() - g_lastDoorClose > 3s) {
 					// Locked, but open: an NPC whose schedule takes them into the room opened it anyway (the game lets
 					// some NPCs through locked doors, for example the inn's own people), and was then sent out or moved
 					// to the waiting spot. Nobody shut it behind them, so it is closed again here.
+					// Only a door that is open or opening: while it is closing (its close animation) it is left alone,
+					// or each check would start the close animation over again (version 2 did, non-stop).
+					g_lastDoorClose = std::chrono::steady_clock::now();
 					RE::BGSOpenCloseForm::SetOpenState(door, false, false);
-					logger::info("room door found open while locked (someone came through it): closed again");
+					logger::info("room door found {} while locked (someone came through it): closed again",
+						state == RE::BGSOpenCloseForm::OPEN_STATE::kOpen ? "open" : "opening");
 				}
 			} else if (playerIn && !letThrough) {
 				LockDoor(door);
@@ -1273,7 +1280,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 2 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 3 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');

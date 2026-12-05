@@ -1,0 +1,1 @@
+Fixed (version 2 bug): the room door kept opening and closing non-stop while locked. It is now only closed again when it is really open, at most once every 3 seconds.
