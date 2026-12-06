@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 5, 0, 0, 0 },
+	.Version = REL::Version{ 6, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -476,6 +476,10 @@ namespace
 		}
 		return faction && a->IsInFaction(faction);
 	}
+
+	// Everyone who was in an OStim scene together with you, this game session (until Skyrim is closed): they may stay in
+	// your rented room like your followers, also after the scene is over. Not saved.
+	std::unordered_set<RE::FormID> g_partners;
 
 	bool IsFollower(RE::Actor* a, RE::PlayerCharacter* pc)
 	{
@@ -1149,7 +1153,20 @@ namespace
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			if (InOStimScene(a)) {
+				if (InOStimScene(pc) && g_partners.insert(a->GetFormID()).second) {
+					logger::info("{:08X} {} is in an OStim scene with you: may stay in your room for the rest of this game session",
+						a->GetFormID(), a->GetName());
+				}
 				Why(a, "in an OStim scene - left alone");
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			if (g_partners.contains(a->GetFormID())) {
+				for (auto& sl : g_st.slots) {
+					if (sl.actor == a->GetFormID()) {
+						Release(sl);  // sent out before the scene: the keep-away package ends
+					}
+				}
+				Why(a, "your OStim partner this game session - stays");
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			if (!g_st.door.lockedByUs) {
@@ -1368,7 +1385,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 5 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 6 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
