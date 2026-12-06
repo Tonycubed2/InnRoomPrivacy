@@ -1,0 +1,1 @@
+SexLab support: SexLab scenes are handled like OStim scenes. Anyone in a SexLab scene in your rented room is left alone during the scene, and anyone who was in a scene with you may stay in your room for the rest of the game session, even when not your follower.

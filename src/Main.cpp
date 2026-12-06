@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 6, 0, 0, 0 },
+	.Version = REL::Version{ 7, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -461,23 +461,29 @@ namespace
 	}
 
 	// ---------------------------------------------------------------- who is sent out
-	// OStim (standalone, OStim NG) puts everyone in a scene in its excitement faction (OStim.esp 0xD93) for the length
-	// of the scene and drives them itself: they are never sent out or kept in the room meanwhile.
+	// Sex scenes from OStim or SexLab: everyone in one is driven by that mod, so they are never sent out or kept in the
+	// room meanwhile.
+	// - OStim (standalone, OStim NG) puts everyone in a scene in its excitement faction (OStim.esp 0xD93) for the scene.
+	// - SexLab puts everyone in a scene in SexLabAnimatingFaction (SexLab.esm 0xE50F) at rank 1 or 2; when the scene ends
+	//   it removes them and then sets rank 0 again (sslActorAlias.UnlockActor), so only rank 1 or more means "in a scene".
 	bool InOStimScene(RE::Actor* a)
 	{
-		static RE::TESFaction* faction = nullptr;
+		static RE::TESFaction* ostim = nullptr;
+		static RE::TESFaction* sexlab = nullptr;
 		static bool            looked = false;
 		if (!looked) {
 			looked = true;
 			if (auto* data = RE::TESDataHandler::GetSingleton()) {
-				faction = data->LookupForm<RE::TESFaction>(0xD93, "OStim.esp"sv);
+				ostim = data->LookupForm<RE::TESFaction>(0xD93, "OStim.esp"sv);
+				sexlab = data->LookupForm<RE::TESFaction>(0xE50F, "SexLab.esm"sv);
 			}
-			logger::info("OStim {}", faction ? "found: actors in a scene are left alone" : "not installed");
+			logger::info("OStim {}, SexLab {}: actors in a scene are left alone", ostim ? "found" : "not installed",
+				sexlab ? "found" : "not installed");
 		}
-		return faction && a->IsInFaction(faction);
+		return (ostim && a->IsInFaction(ostim)) || (sexlab && a->GetFactionRank(sexlab, false) >= 1);
 	}
 
-	// Everyone who was in an OStim scene together with you, this game session (until Skyrim is closed): they may stay in
+	// Everyone who was in an OStim or SexLab scene together with you, this game session (until Skyrim is closed): they may stay in
 	// your rented room like your followers, also after the scene is over. Not saved.
 	std::unordered_set<RE::FormID> g_partners;
 
@@ -1154,10 +1160,10 @@ namespace
 			}
 			if (InOStimScene(a)) {
 				if (InOStimScene(pc) && g_partners.insert(a->GetFormID()).second) {
-					logger::info("{:08X} {} is in an OStim scene with you: may stay in your room for the rest of this game session",
+					logger::info("{:08X} {} is in a sex scene (OStim or SexLab) with you: may stay in your room for the rest of this game session",
 						a->GetFormID(), a->GetName());
 				}
-				Why(a, "in an OStim scene - left alone");
+				Why(a, "in an OStim or SexLab scene - left alone");
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			if (g_partners.contains(a->GetFormID())) {
@@ -1166,7 +1172,7 @@ namespace
 						Release(sl);  // sent out before the scene: the keep-away package ends
 					}
 				}
-				Why(a, "your OStim partner this game session - stays");
+				Why(a, "your OStim or SexLab partner this game session - stays");
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			if (!g_st.door.lockedByUs) {
@@ -1385,7 +1391,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 6 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 7 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
