@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 4, 0, 0, 0 },
+	.Version = REL::Version{ 5, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -461,6 +461,22 @@ namespace
 	}
 
 	// ---------------------------------------------------------------- who is sent out
+	// OStim (standalone, OStim NG) puts everyone in a scene in its excitement faction (OStim.esp 0xD93) for the length
+	// of the scene and drives them itself: they are never sent out or kept in the room meanwhile.
+	bool InOStimScene(RE::Actor* a)
+	{
+		static RE::TESFaction* faction = nullptr;
+		static bool            looked = false;
+		if (!looked) {
+			looked = true;
+			if (auto* data = RE::TESDataHandler::GetSingleton()) {
+				faction = data->LookupForm<RE::TESFaction>(0xD93, "OStim.esp"sv);
+			}
+			logger::info("OStim {}", faction ? "found: actors in a scene are left alone" : "not installed");
+		}
+		return faction && a->IsInFaction(faction);
+	}
+
 	bool IsFollower(RE::Actor* a, RE::PlayerCharacter* pc)
 	{
 		if (a->IsPlayerTeammate()) {
@@ -927,7 +943,7 @@ namespace
 		if (a_keep) {
 			for (auto* f : a_followers) {
 				const auto id = f->GetFormID();
-				if (DrivenByOtherMod(f) || InBed(f)) {
+				if (DrivenByOtherMod(f) || InBed(f) || InOStimScene(f)) {
 					g_handsOffUntil[id] = now + kHandsOffHold;
 					g_handsOff.insert(id);
 				} else if (auto it = g_handsOffUntil.find(id); it != g_handsOffUntil.end()) {
@@ -1130,6 +1146,10 @@ namespace
 			if (auto furn = a->GetOccupiedFurniture().get(); furn && IsBed(furn.get()) && furn.get() != bed &&
 																 !InRoom(bedPos, furn->GetPosition())) {
 				Why(a, "lying in another bed outside the room");
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			if (InOStimScene(a)) {
+				Why(a, "in an OStim scene - left alone");
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			if (!g_st.door.lockedByUs) {
@@ -1348,7 +1368,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 4 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 5 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
