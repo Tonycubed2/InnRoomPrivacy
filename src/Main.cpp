@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 7, 0, 0, 0 },
+	.Version = REL::Version{ 8, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -487,9 +487,44 @@ namespace
 	// your rented room like your followers, also after the scene is over. Not saved.
 	std::unordered_set<RE::FormID> g_partners;
 
+	// ORomance (and ORomance Plus, which keeps the same quest): someone you asked to follow you there is not a game
+	// follower (no teammate flag, not in CurrentFollowerFaction). ORomance only puts her in one of its follow aliases of
+	// ORomanceQuest (ORomance.esp 0x800): 0 ORomanceFollower (during its dialogue), 2 and 3 ORomanceFollowerLong, and
+	// ORomance Plus's 4 ORomanceFollower3 and 6 ORomanceFollower4. Without this she was sent out of the room as a
+	// stranger and kept away by the keep-away package, while ORomance's follow package pulled her back to you: she ran
+	// off over and over.
+	bool IsORomanceFollower(RE::Actor* a)
+	{
+		static RE::TESQuest* quest = nullptr;
+		static bool          looked = false;
+		if (!looked) {
+			looked = true;
+			if (auto* data = RE::TESDataHandler::GetSingleton()) {
+				quest = data->LookupForm<RE::TESQuest>(0x800, "ORomance.esp"sv);
+			}
+			logger::info("ORomance {}: the NPCs it has follow you count as your followers", quest ? "found" : "not installed");
+		}
+		if (!quest) {
+			return false;
+		}
+		const auto me = a->GetFormID();
+		for (const auto& [aliasID, handle] : quest->refAliasMap) {
+			if (aliasID != 0 && aliasID != 2 && aliasID != 3 && aliasID != 4 && aliasID != 6) {
+				continue;
+			}
+			if (auto ref = handle.get(); ref && ref->GetFormID() == me) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	bool IsFollower(RE::Actor* a, RE::PlayerCharacter* pc)
 	{
 		if (a->IsPlayerTeammate()) {
+			return true;
+		}
+		if (IsORomanceFollower(a)) {
 			return true;
 		}
 		if (g_followerFaction && a->GetFactionRank(g_followerFaction, false) >= 0) {
@@ -1127,6 +1162,12 @@ namespace
 			const auto pos = a->GetPosition();
 			const bool in = InRoom(bedPos, pos);
 			if (IsFollower(a, pc)) {
+				for (auto& sl : g_st.slots) {
+					if (sl.actor == a->GetFormID()) {
+						logger::info("{:08X} {} is your follower now: no longer kept out of the room", a->GetFormID(), a->GetName());
+						Release(sl);  // sent out before she became a follower (or before this version knew her as one)
+					}
+				}
 				followers.push_back(a);
 				if (in) {
 					Why(a, "follower - stays");
@@ -1391,7 +1432,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 7 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 8 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
