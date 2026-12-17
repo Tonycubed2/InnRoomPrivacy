@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 10, 0, 0, 0 },
+	.Version = REL::Version{ 11, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -538,6 +538,25 @@ namespace
 			}
 			if (auto ref = handle.get(); ref && ref->GetFormID() == me) {
 				return true;
+			}
+		}
+		return false;
+	}
+
+	// Vanilla: after you rent a room the innkeeper walks you to it and says "let me know if you need anything"
+	// (quest WIRentRoomWalkTo, Skyrim.esm 0xA3C4B, alias 0 "Innkeeper", package WIRentRoomWalkToInnkeeperPackage).
+	// When you got to the room first, she was taken for a stranger: kept out by the locked door and sent away, and the
+	// scene kept sending her back. While that quest runs she may come to the room and finish her line.
+	bool ShowingYouTheRoom(RE::Actor* a)
+	{
+		static auto* quest = RE::TESForm::LookupByID<RE::TESQuest>(0xA3C4B);
+		if (!quest || !quest->IsEnabled()) {
+			return false;
+		}
+		for (const auto& [aliasID, handle] : quest->refAliasMap) {
+			if (aliasID == 0) {
+				auto ref = handle.get();
+				return ref && ref.get() == a;
 			}
 		}
 		return false;
@@ -1185,6 +1204,18 @@ namespace
 			}
 			const auto pos = a->GetPosition();
 			const bool in = InRoom(bedPos, pos);
+			if (ShowingYouTheRoom(a)) {
+				for (auto& sl : g_st.slots) {
+					if (sl.actor == a->GetFormID()) {
+						Release(sl);  // sent away before her walk to your room: her keep-away package ends
+					}
+				}
+				if (door && !in && pos.GetDistance(doorPos) < g_set.unlockDistance * 2.0f) {
+					followerComingIn = true;  // the door opens for her
+				}
+				Why(a, "the innkeeper showing you your room - left alone");
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
 			if (IsFollower(a, pc)) {
 				for (auto& sl : g_st.slots) {
 					if (sl.actor == a->GetFormID()) {
@@ -1480,7 +1511,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 10 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 11 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');

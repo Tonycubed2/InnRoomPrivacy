@@ -1,0 +1,1 @@
+Innkeeper showing you your room: after you rent a room, the vanilla game has the innkeeper walk you to it to say "let me know if you need anything". When you got to the room first, the innkeeper was treated as a stranger: kept out by the locked door and sent away, while the game kept sending them back. During that walk the innkeeper is now left alone and the door opens for them.
