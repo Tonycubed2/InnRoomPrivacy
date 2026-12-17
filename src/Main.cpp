@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 9, 0, 0, 0 },
+	.Version = REL::Version{ 10, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -1277,6 +1277,30 @@ namespace
 			logger::info("Nether's Follower Framework tavern quest stopped: it sends followers out of your room to the serving wench");
 		}
 
+		// Vanilla "lucky to find that" (WIAddItem01, Skyrim.esm 0x2C437): when you pick something up, the game picks an NPC
+		// nearby and sends her to you to say it (package WIAddItem01SayToPackage on alias 2 "Spectator"). In your rented
+		// room that walked a stranger in through the door, only to be sent out again. While you are in your room the
+		// quest is stopped when its spectator is not one of your followers (or your OStim/SexLab partner).
+		if (playerIn) {
+			static auto* wiAddItem01 = RE::TESForm::LookupByID<RE::TESQuest>(0x2C437);
+			if (wiAddItem01 && wiAddItem01->IsEnabled()) {
+				for (const auto& [aliasID, handle] : wiAddItem01->refAliasMap) {
+					if (aliasID != 2) {
+						continue;
+					}
+					auto  ref = handle.get();
+					auto* a = ref ? ref->As<RE::Actor>() : nullptr;
+					if (a && !IsFollower(a, pc) && !g_partners.contains(a->GetFormID())) {
+						logger::info("{:08X} {} was sent to you to say \"lucky to find that\" (WIAddItem01): stopped, you are in your rented room",
+							a->GetFormID(), a->GetName());
+						wiAddItem01->Stop();
+						a->EvaluatePackage(true, false);
+					}
+					break;
+				}
+			}
+		}
+
 		// Followers are kept in the room only while you are calm: with your weapon out or in combat they are released at
 		// once, so their own follower AI takes over again (they draw their weapons with you and fight).
 		const bool playerReady = pc->AsActorState()->IsWeaponDrawn() || pc->IsInCombat();
@@ -1456,7 +1480,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 9 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 10 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
