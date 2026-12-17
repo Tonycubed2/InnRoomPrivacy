@@ -1,0 +1,1 @@
+OStim: a scene on your rented bed no longer ends the rental. OStim gives the bed to its own faction for the length of a scene, so the bed looked no longer yours, the room rental ended and the room filled with people. The bed now still counts as yours during an OStim scene.

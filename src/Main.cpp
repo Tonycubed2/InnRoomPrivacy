@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 8, 0, 0, 0 },
+	.Version = REL::Version{ 9, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -438,9 +438,33 @@ namespace
 		return static_cast<RE::TESObjectREFR*>(bedObj->Resolve(static_cast<RE::VMTypeID>(RE::FormType::Reference)));
 	}
 
+	// OStim, while a scene uses a bed, makes the bed "private": it sets the bed's owner to its empty faction
+	// (OStimEmptyFaction, OStim.esp 0xDED) and puts the old owner back when the scene ends (Thread.cpp, setPrivate /
+	// setOwner(furnitureOwner)). Without this the rented bed looked no longer yours as soon as a scene started there: the
+	// rental ended and everyone was let back in.
+	bool OwnedByOStimScene(RE::TESObjectREFR* a_bed)
+	{
+		static RE::TESFaction* empty = nullptr;
+		static bool            looked = false;
+		if (!looked) {
+			looked = true;
+			if (auto* data = RE::TESDataHandler::GetSingleton()) {
+				empty = data->LookupForm<RE::TESFaction>(0xDED, "OStim.esp"sv);
+			}
+		}
+		return empty && a_bed && a_bed->GetOwner() == empty;
+	}
+
 	bool RentedByPlayer(RE::TESObjectREFR* a_bed, RE::PlayerCharacter* a_pc)
 	{
-		return a_bed && a_bed->GetOwner() == a_pc->GetActorBase();
+		if (!a_bed) {
+			return false;
+		}
+		if (a_bed->GetOwner() == a_pc->GetActorBase()) {
+			return true;
+		}
+		// our rented bed, taken over by an OStim scene for now: still yours
+		return a_bed->GetFormID() == g_st.bed && OwnedByOStimScene(a_bed);
 	}
 
 	RE::TESObjectREFR* FindRentedBed(RE::TESObjectCELL* a_cell, RE::PlayerCharacter* a_pc)
@@ -1432,7 +1456,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 8 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 9 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
