@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 11, 0, 0, 0 },
+	.Version = REL::Version{ 12, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -569,6 +569,15 @@ namespace
 		}
 		if (IsORomanceFollower(a)) {
 			return true;
+		}
+		// Someone a mod only gave a follow package aimed at you (SkyrimNet's "Follower", unlike its "Companion", is a
+		// regular NPC with just a follow package): no teammate flag, no follower faction. The game's AI keeps the actor
+		// it follows in the process data (AIProcess::followTarget); when that is you, she is following you.
+		if (auto* proc = a->GetActorRuntimeData().currentProcess) {
+			RE::NiPointer<RE::TESObjectREFR> target;
+			if (proc->followTarget && RE::TESObjectREFR::LookupByHandle(proc->followTarget, target) && target.get() == pc) {
+				return true;
+			}
 		}
 		if (g_followerFaction && a->GetFactionRank(g_followerFaction, false) >= 0) {
 			return true;
@@ -1511,7 +1520,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 11 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 12 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');

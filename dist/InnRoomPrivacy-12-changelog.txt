@@ -1,0 +1,1 @@
+Followers that only have a follow package (for example SkyrimNet's "Follower", as opposed to its "Companion"): they are not marked as followers by the game (no follower faction, no teammate flag), so they were treated as strangers and sent out of your rented room. Anyone the game's AI shows as following you now counts as your follower and stays with you.
