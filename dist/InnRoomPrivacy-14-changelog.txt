@@ -1,0 +1,1 @@
+Someone sitting on furniture in your room (a chair, bench or stool) is now made to get up and leave. Before, a seated NPC could stay on that furniture and in the room even after being sent out (reported by Kzuaal).

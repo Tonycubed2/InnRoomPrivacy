@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 13, 0, 0, 0 },
+	.Version = REL::Version{ 14, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -633,6 +633,13 @@ namespace
 						id, a->GetName(), a_moveNow ? "back inside the locked room (placed there while time passed)" : "still in the room 10 s after being sent out", PackageText(a), a->GetFactionRank(g_evicted, false) >= 0, furn ? furn->GetFormID() : 0,
 						a->IsInCombat(), a->GetActorRuntimeData().currentProcess ? "yes" : "no");
 					if (auto dest = g_quest->GetAliasedRef(0).get()) {
+						// Someone sitting (a chair, a bench, a stool...) stays on that furniture: a new package and even a
+						// move did not get her off it, so she stayed in the room (reported by Kzuaal). Off it first.
+						if (furn && furn.get() != dest.get() && a->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal) {
+							a->StopInteractingQuick(true);
+							logger::info("{:08X} {} got up from {:08X} {} first", id, a->GetName(), furn->GetFormID(),
+								furn->GetBaseObject() ? furn->GetBaseObject()->GetName() : "");
+						}
 						a->MoveTo(dest.get());
 						a->EvaluatePackage(true, false);
 						logger::info("moved {:08X} {} to the waiting spot {:08X}", id, a->GetName(), dest->GetFormID());
@@ -1574,7 +1581,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 12 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 14 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
