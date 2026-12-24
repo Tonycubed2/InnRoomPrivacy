@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 12, 0, 0, 0 },
+	.Version = REL::Version{ 13, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -849,6 +849,38 @@ namespace
 		}
 	}
 
+	// (13) The room door was already locked when the room was rented: by the game, a quest script or another mod (a
+	// Novice lock on the Bannered Mare's upstairs room door, which has no lock in Skyrim.esm). Before 13 the mod left
+	// such a lock alone, so you were locked out of the room you had paid for. Now the lock is taken over like our own:
+	// its state is saved, the door opens when you or a follower walk up to it, and it gets that state back when the
+	// rental ends.
+	void TakeOverLockedDoor(RE::TESObjectREFR* a_door)
+	{
+		auto& ds = g_st.door;
+		auto* lock = a_door->GetLock();
+		if (!lock || !lock->IsLocked() || ds.lockedByUs) {
+			return;
+		}
+		if (!ds.saved) {
+			ds.hadLock = true;
+			ds.level = lock->baseLevel;
+			ds.locked = true;
+			ds.key = lock->key ? lock->key->GetFormID() : 0;
+			ds.saved = true;
+		}
+		if (!ds.ownerSaved) {
+			auto* own = a_door->extraList.GetOwner();
+			ds.owner = own ? own->GetFormID() : 0;
+			ds.ownerSaved = true;
+			if (auto* pcBase = RE::PlayerCharacter::GetSingleton()->GetActorBase()) {
+				a_door->extraList.SetOwner(pcBase);
+			}
+		}
+		ds.lockedByUs = true;
+		logger::info("room door {:08X} was already locked (level {}, key {:08X}) by the game or another mod: it now opens for you while the room is rented",
+			a_door->GetFormID(), static_cast<int>(lock->baseLevel), lock->key ? lock->key->GetFormID() : 0);
+	}
+
 	void UnlockDoor(RE::TESObjectREFR* a_door)
 	{
 		if (auto* lock = a_door->GetLock()) {
@@ -1174,6 +1206,25 @@ namespace
 		}
 		const bool playerIn = InRoom(bedPos, pc->GetPosition());
 		if (!g_st.active) {
+			// (13) before you first walk in: a door someone else locked must still open for you
+			if (g_set.lockDoor) {
+				auto* d = g_st.door.door ? RE::TESForm::LookupByID<RE::TESObjectREFR>(g_st.door.door) : nullptr;
+				if (!d) {
+					g_st.door = {};
+					d = RoomDoor(bed, cell);
+					if (d) {
+						g_st.door.door = d->GetFormID();
+						logger::info("room door {:08X}", g_st.door.door);
+					}
+				}
+				if (d) {
+					TakeOverLockedDoor(d);
+					if (g_st.door.lockedByUs && pc->GetPosition().GetDistance(d->GetPosition()) < g_set.unlockDistance) {
+						UnlockDoor(d);
+						logger::info("room door unlocked for you (before you first walked in)");
+					}
+				}
+			}
 			if (!playerIn) {
 				return;
 			}
@@ -1194,6 +1245,9 @@ namespace
 					g_st.door.door = door->GetFormID();
 					logger::info("room door {:08X}", g_st.door.door);
 				}
+			}
+			if (door) {
+				TakeOverLockedDoor(door);
 			}
 		}
 		// The door opens only for: you, a follower outside who is coming in, or a stranger still inside who has to get out.
