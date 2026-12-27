@@ -1,0 +1,1 @@
+Logs: the last 5 game sessions are kept. InnRoomPrivacy.log is the newest; InnRoomPrivacy.1.log to InnRoomPrivacy.4.log are the sessions before it, so starting the game again no longer wipes the log of a problem.

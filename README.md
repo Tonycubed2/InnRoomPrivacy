@@ -25,6 +25,10 @@ When you rent a room from an innkeeper and walk into it:
 - `SKSE/Plugins/InnRoomPrivacy.ini`: room size limits, keep-away hours, door locking, messages.
 - `SKSE/Plugins/InnRoomPrivacy_Rooms.ini`: one section per rented bed. The mod writes what it measured there; you can set a room's area or door by hand. Ships with hand-set areas for the Bannered Mare and the Windpeak Inn.
 
+## Logs
+
+`Documents\My Games\Skyrim Special Edition\SKSE\InnRoomPrivacy.log` is the current game session. The 4 sessions before it are kept as `InnRoomPrivacy.1.log` (the last one) to `InnRoomPrivacy.4.log` (the oldest), so starting the game again does not wipe the log of a problem.
+
 ## How rented rooms are found
 
 The vanilla `RentRoomScript` on each innkeeper has a `Bed` property, and renting makes that bed player-owned for the rent time. The plugin reads that property, so it only acts on beds you actually paid for.

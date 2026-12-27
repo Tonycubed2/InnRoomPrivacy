@@ -21,7 +21,7 @@
 #undef GetObject  // windows.h maps it to GetObjectW
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 14, 0, 0, 0 },
+	.Version = REL::Version{ 15, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -1580,8 +1580,9 @@ namespace
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
-	SKSE::Init(a_skse);
-	logger::info("InnRoomPrivacy 14 loading; game runtime {}", REL::Module::get().version().string());
+	// version 15: keep the last 5 logs (InnRoomPrivacy.log is this session, InnRoomPrivacy.1.log the one before, up to .4.log)
+	SKSE::Init(a_skse, { .logRotate = 4 });
+	logger::info("InnRoomPrivacy 15 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
