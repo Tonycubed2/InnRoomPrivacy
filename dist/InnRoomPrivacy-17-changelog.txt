@@ -1,0 +1,4 @@
+Version 17
+- Sleeping in an inn room bed rents it: the room price is taken when you start to sleep, not when you click the bed or get up. Cancelling the Sleep menu costs nothing. If your rent would run out during the sleep, the next night is paid when the sleep starts.
+- After Sleep/Wait, anyone the game placed in your room while time passed is moved out at once instead of walking around the room first.
+- New INI setting bRentOnSleep (default 1).

@@ -1,0 +1,10 @@
+Version 19 (includes the changes of 16, 17 and 18)
+- Strangers no longer end up in your rented room while you sleep or wait. Sleep/Wait moves NPCs along their schedules in 15-minute steps, and inn-wide schedules took them into the room. Now every step is watched: anyone a step puts in the room is put back where they were before it, while the screen is still black. When you wake up, the room holds only you and your followers.
+- Someone walking towards your room (through the door or an open side) is turned away at the edge before stepping in.
+- NPCs sent out of your room walk out on their own and are never moved in front of you. Someone is only moved if she has stopped moving for 20 seconds and you cannot see her.
+- NPCs who were sent out and come back get the keep-away package again (the game could drop it, for example after loading a save).
+- The waiting spot for sent-away NPCs is chosen so their wandering area stays clear of your room (before, it reached into the room and they sat on the room's chairs).
+- A follower walking to bed keeps the room door unlocked for at most 20 seconds; then it is locked again, so strangers cannot walk in and leave it open.
+- Sleeping in an inn bed rents it: the price is taken when the sleep starts, not when you click the bed or get up. Cancelling the Sleep menu costs nothing. If the rent would run out during the sleep, the next night is paid when the sleep starts. A rent made with a version before 17 is taken over for the inn's rent time with no gold taken, so the room stays yours when you wake.
+- NPCs in a quest scene are never kept out, so quests are not broken.
+- New INI settings: bRentOnSleep (default 1), fApproachMargin (default 150).

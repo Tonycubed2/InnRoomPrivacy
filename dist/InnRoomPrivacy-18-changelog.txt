@@ -1,0 +1,7 @@
+Version 18
+- Strangers no longer end up in your rented room while you sleep or wait. Sleep/Wait runs in 15-minute steps and every step moves NPCs along their schedules; inn-wide schedules (sandbox in the whole inn, beds within 1000 units) took them into the room. Now each step is watched: anyone a step puts inside the room is put back where they were before that step and kept away, while the screen is still black. When you wake up, the room holds only you and your followers.
+- The "move them out after waking" pass from version 17 is removed.
+- The waiting spot for sent-away NPCs is now chosen so their wandering area stays clear of your room (before, it reached into the room and they sat on the room's chairs).
+- Someone walking towards your room (through the door or an open side) is sent away at the edge before stepping in.
+- NPCs in a quest scene are never kept out (logged), so quests are not broken.
+- New INI setting fApproachMargin (default 150).

@@ -12,6 +12,48 @@
 //    you or a follower walk up to it, and locks again behind you. Followers are never locked out.
 //  - When the rent runs out, everyone is released and the door gets its own lock state back.
 // Followers (teammates, CurrentFollowerFaction), summons and anyone in combat are never touched.
+// Version 17:
+//  - Renting by sleeping: when you start to sleep (you chose Sleep in the Sleep/Wait menu) in an inn's room bed that is
+//    not yours, or in your rented bed while its rent would run out during this sleep, the innkeeper's room price is
+//    taken then, before the sleep, and the bed is yours for the rent time. Cancelling the menu costs nothing.
+//    (I'm a Customer Dammit rented the bed on click and charged again on getting up after the rent ran out.)
+// Version 18: strangers never get into the rented room, also not while you sleep or wait.
+//  - How they got in (02:23 test, 8 h sleep in the Bannered Mare): the game runs Sleep/Wait in steps of
+//    iSecondsToSleepPerUpdate (900 game seconds). Each step (the player's sleep step, SkyrimSE.exe ID 40485) runs the
+//    actors' AI for those 15 minutes (ProcessLists, ID 400315: functions 41304/41305/41307/41367), so everyone's
+//    package moves them on. Their packages cover the whole inn: MQ201DelphineSandboxWhiterun is a sandbox "in cell
+//    WhiterunBanneredMare", WhiterunMikaelBannererdMarePackage a sandbox within 512 of his editor spot,
+//    DefaultSleepPackageAnyTime finds a bed within 1000 units, WhiterunUlfberthHomePackage within 500. The rented room is
+//    part of those areas (its open sides join the balcony), so steps put them in it. When the menu closed, six were in
+//    the room at once.
+//  - Our own keep-away package helped: a sandbox of radius 256 around the waiting spot, and that spot had to be only
+//    150 beyond the room edge, so the sandbox reached into the room and its chairs (Elethor sat down on the room's
+//    chair 000C9038 after being sent out).
+//  Now:
+//  - Every sleep/wait step is watched (hook on ID 40485): before the step the place of every stranger in the inn is
+//    noted; right after the step, anyone the step put inside the room is put back where they were before the step
+//    (off any chair or bed first) and gets the keep-away package, so the next steps take them elsewhere. This happens
+//    while the screen is black, step by step, so the room is never seen with a stranger in it. The last step ends
+//    before the menu closes; for 1.5 s after it closes the same check runs every frame.
+//  - The waiting spot is chosen so the keep-away sandbox (its radius read from IRP_KeepAwayPackage) stays clear of the
+//    room, and the room's own chairs can no longer be picked by it.
+//  - While you are awake: a stranger walking towards the room who would be inside it within one second is sent away
+//    at the edge, before stepping in (also through the open sides).
+//  - Quest safety: an NPC in a quest scene is never kept out; it is logged once ("quest scene").
+//  - The v17 "move them out after waking" pass is gone.
+// Version 19 (10:27-10:36 test, Bannered Mare):
+//  - Sent-out strangers were moved by hand in front of you: E90093B6 Citizen and 922985C6 Elite Whiterun Guard were
+//    "still in the room 10 s after being sent out" with furniture 00058E79 and were moved to the waiting spot. 00058E79
+//    is CommonChair02L on the ground floor (Skyrim.esm REFR at 205,-830,68), 131 units from the waiting spot chair
+//    000C8FC0: the keep-away sandbox had already picked it for them and they were walking down to it (sit state
+//    normal, so not sitting). The walk from the upstairs room takes longer than 10 s. Now someone sent out is only
+//    moved if she has stopped making progress (moved less than 64 units in 20 s) AND you cannot see her (the
+//    player's own line-of-sight test, SkyrimSE.exe ID 40520, the one Papyrus HasLOS uses when called on the player).
+//    Anyone you can see is never moved: she keeps her package and walks out.
+//  - A rent from before version 17 (its end not known) ran out during the sleep and the room was not yours on waking
+//    (10:33:56). Now, when a sleep starts in such a rent, it is taken over without charge: the innkeeper's rent timer is
+//    started again for RentHours from the sleep start, and the rent is kept yours until then (also if an old timer
+//    still ends it).
 #include "PCH.h"
 
 #include <SimpleIni.h>
@@ -20,8 +62,20 @@
 
 #undef GetObject  // windows.h maps it to GetObjectW
 
+namespace RE
+{
+	// Not defined in CommonLibSSE-NG. Layout read from SkyrimSE 1.6.1170: SkyrimVM's TESSleepStartEvent sink (vtable
+	// ID 217129, ProcessEvent at +0x9C7910) passes the float at +0 and the float at +4 as Papyrus OnSleepStart's
+	// afSleepStartTime and afDesiredSleepEndTime (game days).
+	struct TESSleepStartEvent
+	{
+		float sleepStartTime;       // 00
+		float desiredSleepEndTime;  // 04
+	};
+}
+
 SKSEPluginInfo(
-	.Version = REL::Version{ 15, 0, 0, 0 },
+	.Version = REL::Version{ 19, 0, 0, 0 },
 	.Name = "InnRoomPrivacy"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -48,6 +102,8 @@ namespace
 		float seatMargin = 150.0f;     // the waiting spot must be at least this far beyond the room edge
 		bool  lockDoor = true;
 		bool  notify = true;
+		bool  rentOnSleep = true;  // sleeping in an inn's room bed rents it (paid when the sleep starts)
+		float approachMargin = 150.0f;  // version 18: strangers this close to the room and heading in are stopped at the edge
 	} g_set;
 
 	void LoadSettings()
@@ -70,8 +126,12 @@ namespace
 		g_set.seatMargin = f("fSeatMargin", 150.0f, 0.0f, 2000.0f);
 		g_set.lockDoor = ini.GetBoolValue("General", "bLockDoor", true);
 		g_set.notify = ini.GetBoolValue("General", "bNotify", true);
+		g_set.rentOnSleep = ini.GetBoolValue("General", "bRentOnSleep", true);
 		logger::info("settings: radius {}-{}, floor +{}/-{}, keep away {} h, lock door {}, unlock distance {}", g_set.minRadius, g_set.roomRadius,
 			g_set.floorAbove, g_set.floorBelow, g_set.keepAwayHours, g_set.lockDoor, g_set.unlockDistance);
+		g_set.approachMargin = f("fApproachMargin", 150.0f, 50.0f, 600.0f);
+		logger::info("settings: rent the bed when you sleep in it {}, strangers heading in are stopped within {} of the room", g_set.rentOnSleep,
+			g_set.approachMargin);
 	}
 
 	void Notify(const char* a_msg)
@@ -109,7 +169,7 @@ namespace
 		DoorState  door;
 	};
 
-	std::mutex       g_lock;
+	std::recursive_mutex g_lock;  // version 18: recursive, the sleep-step hook and Tick share helpers
 	State            g_st;
 	std::atomic_bool g_ready = false;
 	bool             g_restartQuest = false;  // a save from before 1.0.8: the quest has no Seat/Guest aliases until it restarts
@@ -121,11 +181,45 @@ namespace
 	RE::TESFaction* g_guestFaction = nullptr;
 
 	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_lastEval;
-	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_inSince;  // sent out but still in the room since
+	// version 19: someone sent out but still in the room: since when, and where she last made progress on her way out
+	struct InRoomTrack
+	{
+		std::chrono::steady_clock::time_point since{};
+		std::chrono::steady_clock::time_point progressAt{};
+		RE::NiPoint3                          pos{};
+		bool                                  toldWalking = false;
+		bool                                  toldSeen = false;
+	};
+	std::unordered_map<RE::FormID, InRoomTrack> g_inSince;
 	std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_atDoorSince;  // follower waiting outside the door since
+	std::unordered_set<RE::FormID> g_loggedStuckAtDoor;  // followers already logged as stuck at the door (20 s)
 	std::chrono::steady_clock::time_point g_lastDoorClose{};  // last time a locked door found open was closed again
 	std::chrono::steady_clock::time_point                                 g_nextScan{};
 	std::unordered_set<std::string>                                       g_said;
+	// version 18: where each stranger near the room was at the last check (to see who is walking in)
+	struct Seen
+	{
+		RE::NiPoint3                          pos;
+		std::chrono::steady_clock::time_point when;
+	};
+	std::unordered_map<RE::FormID, Seen> g_lastSeen;
+
+	// Version 17: how long the rent of the bed lasts (co-save record RENT). until = game days passed; 0 = not known
+	// (a rent from a save made before version 17). paidByUs: we took the gold for it when a sleep started.
+	struct RentState
+	{
+		RE::FormID bed = 0;
+		float      until = 0.0f;
+		bool       paidByUs = false;
+	};
+	RentState                             g_rent;
+	// Version 18: from the last sleep/wait step until 1.5 s after the Sleep/Wait menu closed, the room is checked every
+	// frame (the screen is still black or fading in). Read by the ticker thread, so atomic (steady_clock ticks).
+	std::atomic<std::int64_t> g_skipGuardUntil{ 0 };
+	bool SkipGuardOn()
+	{
+		return std::chrono::steady_clock::now().time_since_epoch().count() < g_skipGuardUntil.load();
+	}
 
 	float Now()
 	{
@@ -617,21 +711,75 @@ namespace
 		return std::format("{:08X}{}{}", pkg->GetFormID(), ed && *ed ? " " : "", ed ? ed : "");
 	}
 
+	// Can you see her? The player's own line-of-sight test (SkyrimSE.exe 1.6.1170 ID 40520): Papyrus HasLOS (native ID
+	// 53829) calls it when the caller is the player. On other game versions the general actor test is used.
+	bool PlayerSees(RE::Actor* a)
+	{
+		auto* pc = RE::PlayerCharacter::GetSingleton();
+		if (!pc || !a || !a->Is3DLoaded()) {
+			return false;
+		}
+		bool dummy = false;
+		if (REL::Module::IsAE()) {
+			using func_t = bool (*)(RE::PlayerCharacter*, RE::TESObjectREFR*, bool*);
+			static REL::Relocation<func_t> func{ REL::ID(40520) };
+			return func(pc, a, &dummy);
+		}
+		return pc->HasLineOfSight(a, dummy);
+	}
+
 	void Evict(RE::Actor* a, float a_now, bool a_moveNow)
 	{
 		const auto id = a->GetFormID();
 		const auto steady = std::chrono::steady_clock::now();
-		for (auto& s : g_st.slots) {
+		for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+			auto& s = g_st.slots[slot];
 			if (s.actor == id) {
 				s.until = a_now + g_set.keepAwayHours / 24.0f;  // came back in: the time starts again
-				auto [it, fresh] = g_inSince.try_emplace(id, steady);
-				if (a_moveNow || (!fresh && steady - it->second > 10s)) {
-					// sent out, but still in the room 10 seconds later: log what holds them, then move them to the waiting spot
+				// The slot (from the co-save) says she is kept out, but the quest alias that gives the keep-away package
+				// may no longer hold her (after a load): Elethor walked back in every 30 s on his own package 0002BE18
+				// while "in" slot. She is put back into the alias.
+				if (auto held = g_quest->GetAliasedRef(slot + 1).get(); held.get() != a) {
+					g_quest->ForceRefIntoAlias(slot + 1, a);
+					a->EvaluatePackage(true, false);
+					logger::info("{:08X} {} was in slot {} but not in its alias (it held {:08X}): put back, package now {}",
+						id, a->GetName(), slot + 1, held ? held->GetFormID() : 0, PackageText(a));
+				}
+				auto [it, fresh] = g_inSince.try_emplace(id, InRoomTrack{ steady, steady, a->GetPosition() });
+				auto& tr = it->second;
+				if (!fresh && a->GetPosition().GetDistance(tr.pos) >= 64.0f) {
+					tr.pos = a->GetPosition();  // she is on her way out
+					tr.progressAt = steady;
+				}
+				const bool stuck = !fresh && steady - tr.progressAt > 20s;
+				if (!fresh && !stuck && !tr.toldWalking && steady - tr.since > 10s) {
+					tr.toldWalking = true;
 					auto furn = a->GetOccupiedFurniture().get();
-					logger::info("{:08X} {} {}: package {}, in evicted faction {}, furniture {:08X}, "
-								 "in combat {}, AI processing {}",
-						id, a->GetName(), a_moveNow ? "back inside the locked room (placed there while time passed)" : "still in the room 10 s after being sent out", PackageText(a), a->GetFactionRank(g_evicted, false) >= 0, furn ? furn->GetFormID() : 0,
-						a->IsInCombat(), a->GetActorRuntimeData().currentProcess ? "yes" : "no");
+					logger::info("{:08X} {} still in the room 10 s after being sent out, but walking out (package {}, furniture {:08X}): left to walk",
+						id, a->GetName(), PackageText(a), furn ? furn->GetFormID() : 0);
+				}
+				if (a_moveNow || stuck) {
+					const bool seen = PlayerSees(a);
+					auto       furn = a->GetOccupiedFurniture().get();
+					if (seen) {
+						// never moved in front of you: she keeps her package and walks out
+						if (!tr.toldSeen) {
+							tr.toldSeen = true;
+							logger::info("{:08X} {} {}: package {}, furniture {:08X}, sit state {}: you can see her, so she is not moved (she walks out)",
+								id, a->GetName(), a_moveNow ? "inside the locked room after the time skip" : "not getting out of the room (no progress for 20 s)",
+								PackageText(a), furn ? furn->GetFormID() : 0, static_cast<int>(a->AsActorState()->GetSitSleepState()));
+						}
+						if (auto le = g_lastEval.find(id); le == g_lastEval.end() || steady - le->second > 3s) {
+							a->AddToFaction(g_evicted, 0);
+							a->EvaluatePackage(true, false);
+							g_lastEval[id] = steady;
+						}
+						return;
+					}
+					logger::info("{:08X} {} {}: package {}, in evicted faction {}, furniture {:08X}, in combat {}, AI processing {}; out of your sight",
+						id, a->GetName(), a_moveNow ? "inside the locked room after the time skip" : "not getting out of the room (no progress for 20 s)",
+						PackageText(a), a->GetFactionRank(g_evicted, false) >= 0, furn ? furn->GetFormID() : 0, a->IsInCombat(),
+						a->GetActorRuntimeData().currentProcess ? "yes" : "no");
 					if (auto dest = g_quest->GetAliasedRef(0).get()) {
 						// Someone sitting (a chair, a bench, a stool...) stays on that furniture: a new package and even a
 						// move did not get her off it, so she stayed in the room (reported by Kzuaal). Off it first.
@@ -642,9 +790,9 @@ namespace
 						}
 						a->MoveTo(dest.get());
 						a->EvaluatePackage(true, false);
-						logger::info("moved {:08X} {} to the waiting spot {:08X}", id, a->GetName(), dest->GetFormID());
+						logger::info("moved {:08X} {} to the waiting spot {:08X} (out of your sight)", id, a->GetName(), dest->GetFormID());
 					}
-					it->second = steady;
+					tr = InRoomTrack{ steady, steady, a->GetPosition() };
 					return;
 				}
 				if (auto le = g_lastEval.find(id); le == g_lastEval.end() || steady - le->second > 3s) {
@@ -666,12 +814,16 @@ namespace
 			s.actor = id;
 			s.until = a_now + g_set.keepAwayHours / 24.0f;
 			g_lastEval[id] = steady;
-			g_inSince[id] = steady;
+			g_inSince[id] = InRoomTrack{ steady, steady, a->GetPosition() };
 			logger::info("sent out {:08X} {} (slot {}); package now {}", id, a->GetName(), i + 1, PackageText(a));
 			if (a_moveNow) {
 				// The door was locked, so they did not walk in: the game put them here while time passed (Sleep/Wait),
-				// following their own schedule. They go straight to the waiting spot instead of walking out past you.
-				if (auto dest = g_quest->GetAliasedRef(0).get()) {
+				// following their own schedule. They go straight to the waiting spot instead of walking out past you -
+				// version 19: only when you cannot see them; otherwise they walk out.
+				if (PlayerSees(a)) {
+					logger::info("{:08X} {} was inside the locked room after the time skip: you can see her, so she walks out (not moved)",
+						id, a->GetName());
+				} else if (auto dest = g_quest->GetAliasedRef(0).get()) {
 					a->MoveTo(dest.get());
 					a->EvaluatePackage(true, false);
 					logger::info("{:08X} {} was inside the locked room (placed there while time passed): moved to the waiting spot {:08X}",
@@ -686,10 +838,28 @@ namespace
 	// ---------------------------------------------------------------- where they wait: alias "Dest"
 	// The waiting spot must be clearly outside the room: on another floor, or beyond fMaxRoomRadius, or behind a wall and
 	// beyond the room's measured size. Never a seat inside the room itself.
-	bool GoodWaitingSpot(RE::TESObjectREFR* a_bed, RE::TESObjectREFR* a_spot)
+	// Version 18: IRP_KeepAwayPackage is a sandbox of radius 256 around the waiting spot (tools/make_esp.py writes it).
+	// Before 18 the spot only had to be fSeatMargin (150) beyond the room edge, so the sandbox reached about 100 units
+	// into the room, chairs included: people sent out sat down in the room (Elethor on 000C9038) or stayed in it. Now
+	// the whole sandbox circle must stay clear of the room, measured flat (on another floor too, as the radius may count
+	// flat). Only when no such spot exists in the cell is the old rule used.
+	constexpr float kKeepAwayRadius = 256.0f;
+
+	// the room, on any floor (flat test only), made a_extra bigger
+	bool NearRoomFlat(const RE::NiPoint3& a_bed, const RE::NiPoint3& a_pos, float a_extra)
+	{
+		RE::NiPoint3 p = a_pos;
+		p.z = a_bed.z;
+		return InRoom(a_bed, p, a_extra);
+	}
+
+	bool GoodWaitingSpot(RE::TESObjectREFR* a_bed, RE::TESObjectREFR* a_spot, bool a_strict = true)
 	{
 		const auto  bp = a_bed->GetPosition();
 		const auto  p = a_spot->GetPosition();
+		if (a_strict) {
+			return !NearRoomFlat(bp, p, kKeepAwayRadius + g_set.seatMargin);
+		}
 		const float dz = p.z - bp.z;
 		if (dz <= -g_set.floorBelow || dz >= g_set.floorAbove) {
 			return true;
@@ -697,13 +867,48 @@ namespace
 		return !InRoom(bp, p, g_set.seatMargin);  // not in the room, and not within fSeatMargin of it
 	}
 
+	RE::TESObjectREFR* PickWaitingSpot(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell, bool a_strict);
+
 	void EnsureDest(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell)
 	{
 		const auto bedPos = a_bed->GetPosition();
+		static bool lastStrict = true;
 		if (auto cur = g_quest->GetAliasedRef(0).get();
-			cur && cur->GetParentCell() == a_cell && !cur->IsDisabled() && GoodWaitingSpot(a_bed, cur.get())) {
-			return;
+			cur && cur->GetParentCell() == a_cell && !cur->IsDisabled() && GoodWaitingSpot(a_bed, cur.get(), lastStrict)) {
+			if (lastStrict || !PickWaitingSpot(a_bed, a_cell, true)) {
+				return;
+			}
 		}
+		auto* pick = PickWaitingSpot(a_bed, a_cell, true);
+		lastStrict = pick != nullptr;
+		if (!pick) {
+			pick = PickWaitingSpot(a_bed, a_cell, false);
+			if (pick) {
+				logger::warn("no waiting spot in this cell keeps the keep-away area ({:.0f} units around it) clear of the room: using the nearest one outside the room",
+					kKeepAwayRadius);
+			}
+		}
+		if (pick) {
+			if (auto cur = g_quest->GetAliasedRef(0).get(); cur && cur.get() == pick) {
+				return;
+			}
+			g_quest->ForceRefIntoAlias(0, pick);
+			logger::info("waiting spot: {:08X} {} ({:.0f} units from the bed, its keep-away area {} the room)", pick->GetFormID(),
+				pick->GetBaseObject()->GetName(), pick->GetPosition().GetDistance(bedPos), lastStrict ? "clear of" : "close to");
+			// everyone already sent out walks to the new spot
+			for (auto& sl : g_st.slots) {
+				if (auto* a = sl.actor ? RE::TESForm::LookupByID<RE::Actor>(sl.actor) : nullptr) {
+					a->EvaluatePackage(true, false);
+				}
+			}
+		} else {
+			logger::warn("no waiting spot found outside the room in this cell");
+		}
+	}
+
+	RE::TESObjectREFR* PickWaitingSpot(RE::TESObjectREFR* a_bed, RE::TESObjectCELL* a_cell, bool a_strict)
+	{
+		const auto bedPos = a_bed->GetPosition();
 		RE::TESObjectREFR* seat = nullptr;
 		RE::TESObjectREFR* anyFurn = nullptr;
 		RE::TESObjectREFR* exitDoor = nullptr;
@@ -721,7 +926,7 @@ namespace
 			if (!furn && !exit) {
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
-			if (!GoodWaitingSpot(a_bed, r)) {
+			if (!GoodWaitingSpot(a_bed, r, a_strict)) {
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			const float d = r->GetPosition().GetDistance(bedPos);
@@ -739,20 +944,7 @@ namespace
 			}
 			return RE::BSContainer::ForEachResult::kContinue;
 		});
-		auto* pick = seat ? seat : anyFurn ? anyFurn : exitDoor;
-		if (pick) {
-			g_quest->ForceRefIntoAlias(0, pick);
-			logger::info("waiting spot: {:08X} {} ({:.0f} units from the bed, outside the room)", pick->GetFormID(),
-				pick->GetBaseObject()->GetName(), pick->GetPosition().GetDistance(bedPos));
-			// everyone already sent out walks to the new spot
-			for (auto& sl : g_st.slots) {
-				if (auto* a = sl.actor ? RE::TESForm::LookupByID<RE::Actor>(sl.actor) : nullptr) {
-					a->EvaluatePackage(true, false);
-				}
-			}
-		} else {
-			logger::warn("no waiting spot found outside the room in this cell");
-		}
+		return seat ? seat : anyFurn ? anyFurn : exitDoor;
 	}
 
 	// ---------------------------------------------------------------- the room door
@@ -966,6 +1158,9 @@ namespace
 			Notify("Inn Room Privacy: your room rental is over.");
 		}
 		logger::info("rental of bed {:08X} ended ({})", g_st.bed, a_why);
+		if (g_rent.bed == g_st.bed) {
+			g_rent = {};
+		}
 		g_st.bed = 0;
 		g_st.active = false;
 		g_room = {};
@@ -1143,7 +1338,473 @@ namespace
 		}
 	}
 
+	// ---------------------------------------------------------------- version 18: who may be in the room
+	// nullptr: a stranger, who must stay out. Otherwise the reason she may be there.
+	const char* AllowedInRoom(RE::Actor* a, RE::PlayerCharacter* pc, RE::TESObjectREFR* a_bed)
+	{
+		if (ShowingYouTheRoom(a)) {
+			return "the innkeeper showing you your room - left alone";
+		}
+		if (IsFollower(a, pc)) {
+			return "follower - stays";
+		}
+		if (InOStimScene(a)) {
+			return "in an OStim or SexLab scene - left alone";
+		}
+		if (g_partners.contains(a->GetFormID())) {
+			return "your OStim or SexLab partner this game session - stays";
+		}
+		if (a->IsInCombat()) {
+			return "in combat - left alone";
+		}
+		// A quest scene (a scene of a quest that has a quest type: main, side, guild, Daedric, misc...) may need her
+		// here: never kept out. Ambient town scenes belong to quests without a type and do not count.
+		if (auto* scene = a->GetCurrentScene(); scene && scene->parentQuest && scene->parentQuest->GetType() != RE::QUEST_DATA::Type::kNone) {
+			static std::unordered_set<std::string> said;
+			const auto key = std::format("{:08X}|{:08X}", a->GetFormID(), scene->GetFormID());
+			if (said.insert(key).second) {
+				logger::info("{:08X} {} is in quest scene {:08X} {} of quest {:08X} {}: left alone in your room so the quest is not broken",
+					a->GetFormID(), a->GetName(), scene->GetFormID(), scene->GetFormEditorID(), scene->parentQuest->GetFormID(),
+					scene->parentQuest->GetFormEditorID());
+			}
+			return "in a quest scene - left alone";
+		}
+		// sitting or lying on something outside the room (the bed next door): not in our room
+		if (auto furn = a->GetOccupiedFurniture().get(); furn && IsBed(furn.get()) && furn.get() != a_bed && !InRoom(a_bed->GetPosition(), furn->GetPosition())) {
+			return "lying in another bed outside the room";
+		}
+		return nullptr;
+	}
+
+	// Gives a stranger the keep-away package (one of the slots) without moving her. Version 18: used for those the
+	// time skip put in the room (after putting them back) and for those about to walk in.
+	bool KeepAway(RE::Actor* a, float a_now, const char* a_why)
+	{
+		const auto id = a->GetFormID();
+		const auto steady = std::chrono::steady_clock::now();
+		for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+			auto& s = g_st.slots[slot];
+			if (s.actor != id) {
+				continue;
+			}
+			s.until = a_now + g_set.keepAwayHours / 24.0f;
+			if (auto held = g_quest->GetAliasedRef(slot + 1).get(); held.get() != a) {
+				g_quest->ForceRefIntoAlias(slot + 1, a);
+				g_lastEval.erase(id);
+			}
+			if (auto le = g_lastEval.find(id); le == g_lastEval.end() || steady - le->second > 3s) {
+				a->AddToFaction(g_evicted, 0);
+				a->EvaluatePackage(true, false);
+				g_lastEval[id] = steady;
+			}
+			return true;
+		}
+		for (std::uint32_t i = 0; i < kSlots; ++i) {
+			auto& s = g_st.slots[i];
+			if (s.actor) {
+				continue;
+			}
+			g_quest->ForceRefIntoAlias(i + 1, a);
+			a->AddToFaction(g_evicted, 0);
+			a->EvaluatePackage(true, false);
+			s.actor = id;
+			s.until = a_now + g_set.keepAwayHours / 24.0f;
+			g_lastEval[id] = steady;
+			logger::info("sent away {:08X} {} (slot {}, {}); package now {}", id, a->GetName(), i + 1, a_why, PackageText(a));
+			return true;
+		}
+		logger::warn("all {} slots in use, {:08X} {} not given the keep-away package", kSlots, id, a->GetName());
+		return false;
+	}
+
+	// TESObjectREFR::MoveTo_Impl (as CommonLib's MoveToNearestNavmesh uses it): the actor to a point in her own cell.
+	void MoveToPoint(RE::Actor* a, const RE::NiPoint3& a_pos)
+	{
+		using func_t = void(RE::TESObjectREFR*, const RE::ObjectRefHandle&, RE::TESObjectCELL*, RE::TESWorldSpace*, const RE::NiPoint3&, const RE::NiPoint3&);
+		static REL::Relocation<func_t> func{ RELOCATION_ID(56227, 56626) };
+		const auto handle = a->CreateRefHandle();
+		func(a, handle, a->GetParentCell(), a->GetWorldspace(), a_pos, a->GetAngle());
+	}
+
+	// ---------------------------------------------------------------- version 18: the time skip (Sleep/Wait)
+	// The game runs a sleep or wait in steps: the player's sleep step (ID 40485, called from PlayerCharacter::Update
+	// while player +0xBE1 bit 2 is set, and from SleepWaitMenu) passes iSecondsToSleepPerUpdate game seconds to the
+	// actors' AI (ProcessLists functions 41304, 41305, 41307, 41367 with that time). That is where strangers' packages put
+	// them in the room. Each step is wrapped: before it, the places of the strangers outside the room are noted; after
+	// it, anyone now in the room is put back where she was before the step and given the keep-away package.
+	std::unordered_map<RE::FormID, RE::NiPoint3> g_skipPrev;  // strangers' last place outside the room
+	std::unordered_map<RE::FormID, int>          g_skipKept;  // how often each was put back this skip
+	std::uint32_t                                g_skipSteps = 0;
+	bool                                         g_skipActive = false;
+
+	bool SkipRoom(RE::PlayerCharacter* pc, RE::TESObjectREFR*& a_bed, RE::TESObjectCELL*& a_cell)
+	{
+		if (!g_ready || !g_quest || !g_evicted || !g_st.bed) {
+			return false;
+		}
+		a_cell = pc->GetParentCell();
+		if (!a_cell || !a_cell->IsInteriorCell()) {
+			return false;
+		}
+		a_bed = RE::TESForm::LookupByID<RE::TESObjectREFR>(g_st.bed);
+		if (!a_bed || a_bed->GetParentCell() != a_cell || !RentedByPlayer(a_bed, pc)) {
+			return false;
+		}
+		if (g_room.bed != a_bed->GetFormID()) {
+			MeasureRoom(a_bed);
+			PickSeat(a_bed, a_cell);
+		}
+		return true;
+	}
+
+	void GuardRoom(const char* a_when, bool a_fromStep = false)
+	{
+		auto* pc = RE::PlayerCharacter::GetSingleton();
+		if (!pc) {
+			return;
+		}
+		std::scoped_lock   lk(g_lock);
+		RE::TESObjectREFR* bed = nullptr;
+		RE::TESObjectCELL* cell = nullptr;
+		if (!SkipRoom(pc, bed, cell)) {
+			return;
+		}
+		if (!g_skipActive) {
+			if (!a_fromStep) {
+				return;  // checks after the menu closed only follow a watched sleep/wait
+			}
+			g_skipActive = true;
+			g_skipSteps = 0;
+			g_skipPrev.clear();
+			g_skipKept.clear();
+			logger::info("time passes (Sleep/Wait) with your rented room {:08X} in this inn: every step is watched, no stranger is let into the room",
+				bed->GetFormID());
+		}
+		EnsureDest(bed, cell);
+		const auto  bedPos = bed->GetPosition();
+		const float now = Now();
+		auto        dest = g_quest->GetAliasedRef(0).get();
+		cell->ForEachReference([&](RE::TESObjectREFR* r) {
+			auto* a = r ? r->As<RE::Actor>() : nullptr;
+			if (!a || a == pc || a->IsDisabled() || a->IsDead() || !a->Is3DLoaded()) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			const auto id = a->GetFormID();
+			const auto pos = a->GetPosition();
+			if (!InRoom(bedPos, pos)) {
+				g_skipPrev[id] = pos;
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			if (const char* why = AllowedInRoom(a, pc, bed)) {
+				Why(a, why);
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			auto        furn = a->GetOccupiedFurniture().get();
+			const auto  pkg = PackageText(a);
+			const auto  furnId = furn ? furn->GetFormID() : 0;
+			const char* furnName = furn && furn->GetBaseObject() ? furn->GetBaseObject()->GetName() : "";
+			if (a->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal) {
+				a->StopInteractingQuick(true);
+			}
+			const char*  where = nullptr;
+			RE::NiPoint3 back{};
+			if (auto it = g_skipPrev.find(id); it != g_skipPrev.end()) {
+				back = it->second;
+				MoveToPoint(a, back);
+				where = "where she was before";
+			} else if (dest) {
+				back = dest->GetPosition();
+				a->MoveTo(dest.get());
+				where = "to the waiting spot (she was not seen outside the room before)";
+			}
+			KeepAway(a, now, "the time skip put her in the room");
+			if (int& n = g_skipKept[id]; n++ < 3) {
+				logger::info("{} {}: {:08X} {} was in the room (at {:.0f},{:.0f},{:.0f}, furniture {:08X} {}, package {}) - {} {} ({:.0f},{:.0f},{:.0f})",
+					a_when, g_skipSteps, id, a->GetName(), pos.x, pos.y, pos.z, furnId, furnName, pkg, where ? "put back" : "NOT moved (no place known)",
+					where ? where : "", back.x, back.y, back.z);
+			}
+			return RE::BSContainer::ForEachResult::kContinue;
+		});
+	}
+
+	void EndSkip()
+	{
+		if (!g_skipActive) {
+			return;
+		}
+		std::string who;
+		for (const auto& [id, n] : g_skipKept) {
+			auto* a = RE::TESForm::LookupByID<RE::Actor>(id);
+			who += std::format("{}{:08X} {} x{}", who.empty() ? "" : ", ", id, a ? a->GetName() : "?", n);
+		}
+		logger::info("time skip over: {} steps watched; kept out of the room: {}", g_skipSteps, who.empty() ? "nobody tried to get in" : who);
+		g_skipActive = false;
+		g_skipPrev.clear();
+		g_skipKept.clear();
+	}
+
+	using SleepStep_t = void (*)(RE::Actor*);
+	SleepStep_t g_sleepStep = nullptr;
+
+	void SleepStepHook(RE::Actor* a_actor)
+	{
+		const bool player = a_actor && a_actor->IsPlayerRef() && g_ready;
+		if (player) {
+			GuardRoom("before sleep/wait step", true);  // also catches what the frame before the step moved
+		}
+		g_sleepStep(a_actor);
+		if (player) {
+			{
+				std::scoped_lock lk(g_lock);
+				++g_skipSteps;
+			}
+			GuardRoom("after sleep/wait step", true);
+			if (g_skipActive) {
+				g_skipGuardUntil = (std::chrono::steady_clock::now() + 1500ms).time_since_epoch().count();
+			}
+		}
+	}
+
+	// Detour at the start of the player's sleep step (ID 40485). Its first 15 bytes (mov [rsp+10],rbx; mov [rsp+18],rsi;
+	// push rdi; sub rsp,50) have no relative addresses, so they are copied into a stub that jumps back to +15.
+	void InstallSleepStepHook()
+	{
+		const REL::Relocation<std::uintptr_t> fn{ RELOCATION_ID(39410, 40485) };
+		const auto                            addr = fn.address();
+		constexpr std::uint8_t                expect[15] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x50 };
+		if (std::memcmp(reinterpret_cast<const void*>(addr), expect, sizeof(expect)) != 0) {
+			const auto* b = reinterpret_cast<const std::uint8_t*>(addr);
+			logger::error("sleep step (ID 40485) does not start with the vanilla bytes ({:02X} {:02X} {:02X} {:02X} {:02X}...): another mod hooked it or this "
+						  "is another game version. Strangers can get into the room while you sleep or wait.",
+				b[0], b[1], b[2], b[3], b[4]);
+			return;
+		}
+		auto& tramp = SKSE::GetTrampoline();
+		auto* stub = static_cast<std::uint8_t*>(tramp.allocate(15 + 14));
+		std::memcpy(stub, reinterpret_cast<const void*>(addr), 15);
+		stub[15] = 0xFF;  // jmp qword ptr [rip+0]
+		stub[16] = 0x25;
+		const std::uint32_t zero = 0;
+		std::memcpy(stub + 17, &zero, 4);
+		const std::uint64_t back = addr + 15;
+		std::memcpy(stub + 21, &back, 8);
+		g_sleepStep = reinterpret_cast<SleepStep_t>(stub);
+		tramp.write_branch<5>(addr, reinterpret_cast<std::uintptr_t>(&SleepStepHook));
+		logger::info("sleep/wait step hooked (SkyrimSE.exe+{:X}): strangers are kept out of the room while time passes", addr - REL::Module::get().base());
+	}
+
 	// ---------------------------------------------------------------- every half second
+
+	// ---------------------------------------------------------------- version 17: the rent is paid when you start to sleep
+	// The innkeeper whose RentRoomScript rents out a_bed (an actor in the bed's cell).
+	RE::Actor* InnkeeperOf(RE::TESObjectREFR* a_bed)
+	{
+		auto* cell = a_bed ? a_bed->GetParentCell() : nullptr;
+		if (!cell) {
+			return nullptr;
+		}
+		RE::Actor* found = nullptr;
+		cell->ForEachReference([&](RE::TESObjectREFR* r) {
+			auto* a = r ? r->As<RE::Actor>() : nullptr;
+			if (a && !a->IsPlayerRef() && InnkeeperBed(a) == a_bed) {
+				found = a;
+				return RE::BSContainer::ForEachResult::kStop;
+			}
+			return RE::BSContainer::ForEachResult::kContinue;
+		});
+		return found;
+	}
+
+	// The vanilla terms the innkeepers' rent dialogue uses (RentRoomScript.RentRoom(DialogueGenericScript)):
+	// DialogueGenericScript.RoomRentalCost (price), .Gold, .RentHours (24 in DialogueGenericScript.psc).
+	struct RentTerms
+	{
+		std::int32_t        cost = 0;
+		float               hours = 0.0f;
+		RE::TESBoundObject* gold = nullptr;
+	};
+
+	bool GetRentTerms(RentTerms& a_out)
+	{
+		auto* quest = RE::TESForm::LookupByEditorID<RE::TESQuest>("DialogueGeneric");
+		auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+		auto* policy = vm ? vm->GetObjectHandlePolicy() : nullptr;
+		if (!quest || !policy) {
+			logger::error("rent: quest DialogueGeneric {}", quest ? "found, but no Papyrus VM" : "not found");
+			return false;
+		}
+		const auto handle = policy->GetHandleForObject(quest->GetFormType(), quest);
+		RE::BSTSmartPointer<RE::BSScript::Object> obj;
+		if (handle == policy->EmptyHandle() || !vm->FindBoundObject(handle, "DialogueGenericScript", obj) || !obj) {
+			logger::error("rent: DialogueGenericScript not found on quest DialogueGeneric {:08X}", quest->GetFormID());
+			return false;
+		}
+		auto objectProp = [&](const char* a_name, RE::FormType a_type) -> RE::TESForm* {
+			const auto* v = obj->GetProperty(a_name);
+			if (!v || !v->IsObject() || !v->GetObject()) {
+				return nullptr;
+			}
+			return static_cast<RE::TESForm*>(v->GetObject()->Resolve(static_cast<RE::VMTypeID>(a_type)));
+		};
+		auto* cost = static_cast<RE::TESGlobal*>(objectProp("RoomRentalCost", RE::FormType::Global));
+		auto* gold = static_cast<RE::TESBoundObject*>(objectProp("Gold", RE::FormType::Misc));
+		const auto* hours = obj->GetProperty("RentHours");
+		if (!cost || !gold || !hours || !hours->IsFloat()) {
+			logger::error("rent: DialogueGenericScript properties missing (RoomRentalCost {}, Gold {}, RentHours {})", cost ? "ok" : "none",
+				gold ? "ok" : "none", hours && hours->IsFloat() ? "ok" : "none");
+			return false;
+		}
+		a_out.cost = static_cast<std::int32_t>(cost->value);
+		a_out.hours = hours->GetFloat();
+		a_out.gold = gold;
+		return a_out.hours > 0.0f;
+	}
+
+	// RegisterForSingleUpdateGameTime on the innkeeper's RentRoomScript: its OnUpdateGameTime -> ClearRoom ends the rent,
+	// as after renting through dialogue. A new registration replaces the old one.
+	void StartRentTimer(RE::Actor* a_keeper, float a_hours)
+	{
+		auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+		auto* policy = vm ? vm->GetObjectHandlePolicy() : nullptr;
+		if (!policy) {
+			return;
+		}
+		const auto handle = policy->GetHandleForObject(a_keeper->GetFormType(), a_keeper);
+		if (handle == policy->EmptyHandle()) {
+			return;
+		}
+		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
+		auto*      args = RE::MakeFunctionArguments(static_cast<float>(a_hours));
+		const bool queued = vm->DispatchMethodCall(handle, "RentRoomScript", "RegisterForSingleUpdateGameTime", args, callback);
+		logger::info("rent: {:08X} {} RentRoomScript.RegisterForSingleUpdateGameTime({}) {}", a_keeper->GetFormID(), a_keeper->GetName(), a_hours,
+			queued ? "queued" : "FAILED");
+	}
+
+	void MakeBedYours(RE::TESObjectREFR* a_bed, RE::Actor* a_keeper, RE::PlayerCharacter* a_pc)
+	{
+		a_bed->SetOwner(a_pc->GetActorBase());                                                     // Bed.SetActorOwner(player)
+		a_keeper->AsActorValueOwner()->SetBaseActorValue(RE::ActorValue::kVariable09, 1.0f);  // innkeeper dialogue: "rented"
+	}
+
+	// A rent the plugin did not see paid (innkeeper dialogue, CHIM, another mod): it was found within 2 s of renting while
+	// you are in the inn, so it is taken to last RentHours from now.
+	void NoteNewRent(RE::TESObjectREFR* a_bed, float a_now)
+	{
+		if (g_rent.bed == a_bed->GetFormID()) {
+			return;  // our own (paid when a sleep started)
+		}
+		RentTerms t;
+		g_rent = {};
+		g_rent.bed = a_bed->GetFormID();
+		if (GetRentTerms(t)) {
+			g_rent.until = a_now + t.hours / 24.0f;
+			logger::info("rent of bed {:08X}: taken to run {} h from now (until day {:.3f})", g_rent.bed, t.hours, g_rent.until);
+		}
+	}
+
+	// The bed was given back to the innkeeper although the rent we took the gold for has not run out: the old rent's
+	// timer (it was replaced only when Papyrus ran our new one) ended it. It stays yours.
+	bool KeepPaidRent(RE::TESObjectREFR* a_bed, RE::PlayerCharacter* a_pc, float a_now)
+	{
+		if (!a_bed || !g_rent.paidByUs || g_rent.bed != a_bed->GetFormID() || a_now >= g_rent.until) {
+			return false;
+		}
+		auto* keeper = InnkeeperOf(a_bed);
+		if (!keeper || keeper->IsDead()) {
+			return false;
+		}
+		MakeBedYours(a_bed, keeper, a_pc);
+		logger::info("bed {:08X} was given back to {:08X} {} although the rent runs until day {:.3f} (now {:.3f}): it stays yours, no gold taken",
+			a_bed->GetFormID(), keeper->GetFormID(), keeper->GetName(), g_rent.until, a_now);
+		return true;
+	}
+
+	// You chose Sleep in the Sleep/Wait menu (TESSleepStartEvent: sent only when the sleep starts, not when the menu
+	// is cancelled).
+	void OnSleepStart(float a_start, float a_end)
+	{
+		if (!g_ready || !g_set.rentOnSleep) {
+			return;
+		}
+		auto* pc = RE::PlayerCharacter::GetSingleton();
+		auto* process = pc ? pc->GetActorRuntimeData().currentProcess : nullptr;
+		auto  furn = process ? process->GetOccupiedFurniture().get() : RE::NiPointer<RE::TESObjectREFR>{};
+		std::scoped_lock lk(g_lock);
+		const float now = Now();
+		logger::info("sleep starts: day {:.3f} to {:.3f} ({:.1f} h), now {:.3f}, in bed {:08X}", a_start, a_end, (a_end - a_start) * 24.0f, now,
+			furn ? furn->GetFormID() : 0);
+		if (!furn || !IsBed(furn.get())) {
+			return;
+		}
+		auto* bed = furn.get();
+		auto* keeper = InnkeeperOf(bed);
+		if (!keeper) {
+			logger::info("sleep: bed {:08X} is not rented out by an innkeeper here: nothing to pay", bed->GetFormID());
+			return;
+		}
+		if (keeper->IsDead()) {
+			logger::info("sleep: the innkeeper {:08X} {} is dead: nothing to pay", keeper->GetFormID(), keeper->GetName());
+			return;
+		}
+		const bool yours = bed->GetOwner() == pc->GetActorBase();
+		const bool known = g_rent.bed == bed->GetFormID() && g_rent.until > 0.0f;
+		if (yours && known && a_end <= g_rent.until) {
+			logger::info("sleep: bed {:08X} is rented until day {:.3f}, after you wake up: nothing to pay", bed->GetFormID(), g_rent.until);
+			return;
+		}
+		if (yours && !known) {
+			// Version 19: a rent whose end is not known (made before version 17, or one this plugin did not see start)
+			// could run out during this sleep - in the 10:33 test it did, and the room was not yours on waking. You paid
+			// for it already, so nothing is charged: the innkeeper's rent timer starts again for RentHours from now (a new
+			// RegisterForSingleUpdateGameTime replaces the old one) and the rent is kept yours until then.
+			RentTerms t;
+			if (!GetRentTerms(t)) {
+				return;
+			}
+			StartRentTimer(keeper, t.hours);
+			g_rent.bed = bed->GetFormID();
+			g_rent.until = a_start + t.hours / 24.0f;
+			g_rent.paidByUs = true;  // kept yours by KeepPaidRent until 'until', like a rent paid at sleep start
+			logger::info("sleep: bed {:08X} is rented, its end not known (a rent from before version 17): taken over, no gold taken; "
+						 "the rent now runs {} h from the sleep start, until day {:.3f}",
+				bed->GetFormID(), t.hours, g_rent.until);
+			return;
+		}
+		RentTerms t;
+		if (!GetRentTerms(t)) {
+			return;
+		}
+		auto       counts = pc->GetInventoryCounts();
+		const auto have = counts.contains(t.gold) ? counts[t.gold] : 0;
+		if (have < t.cost) {
+			logger::info("sleep: room price {} gold, you have {}: not rented", t.cost, have);
+			Notify(std::format("Inn Room Privacy: you need {} gold to rent this bed.", t.cost).c_str());
+			return;
+		}
+		pc->RemoveItem(t.gold, t.cost, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+		MakeBedYours(bed, keeper, pc);
+		StartRentTimer(keeper, t.hours);
+		// version 18: the room is yours from this moment, so the sleep steps that follow already keep it private
+		if (g_st.bed != bed->GetFormID()) {
+			if (g_st.bed) {
+				EndRental("a room was rented somewhere else");
+			}
+			g_st.bed = bed->GetFormID();
+			g_st.active = true;  // you are lying in its bed
+			logger::info("rented bed {:08X} in {} as the sleep starts: its room is kept private from the first sleep step", g_st.bed,
+				bed->GetParentCell() ? bed->GetParentCell()->GetFormEditorID() : "");
+		}
+		g_rent.bed = bed->GetFormID();
+		g_rent.until = a_start + t.hours / 24.0f;
+		g_rent.paidByUs = true;
+		logger::info("sleep: {} - paid {} gold (had {}) to {:08X} {}; bed {:08X} is yours for {} h, until day {:.3f}",
+			yours ? "the rent would run out during this sleep" : "the bed was not yours", t.cost, have, keeper->GetFormID(), keeper->GetName(),
+			bed->GetFormID(), t.hours, g_rent.until);
+		Notify(std::format("Inn Room Privacy: you paid {} gold for the room.", t.cost).c_str());
+	}
+
+	void Tick();
+
 	void Tick()
 	{
 		if (!g_ready || !g_quest || !g_evicted) {
@@ -1168,6 +1829,9 @@ namespace
 
 		std::scoped_lock lk(g_lock);
 		const float now = Now();
+		if (g_skipActive && !SkipGuardOn()) {
+			EndSkip();  // version 18: the watched sleep/wait is over
+		}
 
 		// time is up for someone - never while the room is still yours: released NPCs walked (or were placed by the
 		// next Sleep/Wait) straight back into the room. Everyone is released when the rent ends (EndRental).
@@ -1179,7 +1843,7 @@ namespace
 
 		// is the rented bed still ours?
 		RE::TESObjectREFR* bed = g_st.bed ? RE::TESForm::LookupByID<RE::TESObjectREFR>(g_st.bed) : nullptr;
-		if (g_st.bed && !RentedByPlayer(bed, pc)) {
+		if (g_st.bed && !RentedByPlayer(bed, pc) && !KeepPaidRent(bed, pc, now)) {
 			EndRental("rent time over");
 			bed = nullptr;
 		}
@@ -1200,6 +1864,7 @@ namespace
 				g_st.bed = found->GetFormID();
 				g_st.active = false;
 				logger::info("rented bed {:08X} in {}", g_st.bed, cell->GetFormEditorID());
+				NoteNewRent(found, now);
 			}
 		}
 		if (!bed || bed->GetParentCell() != cell) {
@@ -1266,6 +1931,7 @@ namespace
 		std::unordered_set<RE::FormID> followersAtDoor;
 
 		std::vector<RE::Actor*> toEvict;
+		std::vector<RE::Actor*> toStop;  // version 18: about to walk into the room
 		std::vector<RE::Actor*> followers;
 		cell->ForEachReference([&](RE::TESObjectREFR* r) {
 			auto* a = r ? r->As<RE::Actor>() : nullptr;
@@ -1302,7 +1968,15 @@ namespace
 					// the door opens for her while she is there
 					// a follower outside on her way to bed (Sleep In Bed's package): the door opens for her as long as
 					// she is there, from twice as far, with no time limit
-					followerComingIn = true;
+					// At most 20 s per approach: a follower stuck near the door (Herika, walking to the player's bed) kept
+					// it unlocked for minutes, and strangers walked in through it and left it open.
+					auto [it, fresh] = g_atDoorSince.try_emplace(a->GetFormID(), std::chrono::steady_clock::now());
+					if (std::chrono::steady_clock::now() - it->second < 20s) {
+						followerComingIn = true;
+					} else if (g_loggedStuckAtDoor.insert(a->GetFormID()).second) {
+						logger::info("follower {:08X} {} has been near the door for 20 s without coming in: door locked again",
+							a->GetFormID(), a->GetName());
+					}
 					followersAtDoor.insert(a->GetFormID());
 				} else if (door && pos.GetDistance(doorPos) < g_set.unlockDistance) {
 					// the door opens for a follower outside for 8 seconds; one who just stands there after that is not
@@ -1316,12 +1990,38 @@ namespace
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			if (!in) {
+				// Version 18: someone walking towards the room (through the door or an open side) who would be inside
+				// it within a second is sent away at the edge, before stepping in.
+				const auto id = a->GetFormID();
+				const auto steadyNow = std::chrono::steady_clock::now();
+				if (InRoom(bedPos, pos, g_set.approachMargin)) {
+					if (auto it = g_lastSeen.find(id); it != g_lastSeen.end()) {
+						const float dt = std::chrono::duration<float>(steadyNow - it->second.when).count();
+						const auto  step = pos - it->second.pos;
+						if (dt > 0.1f && dt < 1.5f && step.Length() > 10.0f) {
+							const auto ahead = pos + step * (1.0f / dt);  // where she is in one second at this pace
+							if (InRoom(bedPos, ahead) && !AllowedInRoom(a, pc, bed)) {
+								toStop.push_back(a);
+							}
+						}
+					}
+					g_lastSeen[id] = { pos, steadyNow };
+				} else {
+					g_lastSeen.erase(id);
+				}
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
+			g_lastSeen.erase(a->GetFormID());
 			// sitting or lying on something outside the room (the bed next door): not in our room
 			if (auto furn = a->GetOccupiedFurniture().get(); furn && IsBed(furn.get()) && furn.get() != bed &&
 																 !InRoom(bedPos, furn->GetPosition())) {
 				Why(a, "lying in another bed outside the room");
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			// Version 18: an NPC in a quest scene is left alone (logged once)
+			if (auto* scene = a->GetCurrentScene(); scene && scene->parentQuest && scene->parentQuest->GetType() != RE::QUEST_DATA::Type::kNone) {
+				AllowedInRoom(a, pc, bed);  // logs the quest and scene once
+				Why(a, "in a quest scene - left alone");
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 			if (InOStimScene(a)) {
@@ -1353,6 +2053,7 @@ namespace
 			return RE::BSContainer::ForEachResult::kContinue;
 		});
 		std::erase_if(g_atDoorSince, [&](const auto& e) { return !followersAtDoor.contains(e.first); });
+		std::erase_if(g_loggedStuckAtDoor, [&](RE::FormID f) { return !followersAtDoor.contains(f); });
 		for (auto it = g_inSince.begin(); it != g_inSince.end();) {
 			const bool still = std::ranges::any_of(toEvict, [&](RE::Actor* a) { return a->GetFormID() == it->first; });
 			it = still ? std::next(it) : g_inSince.erase(it);
@@ -1365,8 +2066,18 @@ namespace
 				}
 			}
 		}
+		// Version 18: the v17 pass that moved strangers out after waking is gone: the sleep/wait steps themselves are
+		// watched (GuardRoom). Someone still found inside in the 1.5 s guard right after the menu closed did not walk in
+		// past you and goes straight to the waiting spot (should not happen; logged by Evict).
+		const bool timeJump = SkipGuardOn();
 		for (auto* a : toEvict) {
-			Evict(a, now, doorWasLocked);
+			Evict(a, now, doorWasLocked || timeJump);
+		}
+		for (auto* a : toStop) {
+			if (auto key = std::format("{:08X}|heading in", a->GetFormID()); g_said.insert(key).second) {
+				logger::info("{:08X} {} was walking into your room (package {}): sent away at the edge", a->GetFormID(), a->GetName(), PackageText(a));
+			}
+			KeepAway(a, now, "was walking into the room");
 		}
 
 		// Nether's Follower Framework "Follower Tavern" sends followers to the serving wench for a drink (package
@@ -1433,9 +2144,60 @@ namespace
 		}
 	}
 
+	// ---------------------------------------------------------------- version 17: events
+	class SleepStartSink final : public RE::BSTEventSink<RE::TESSleepStartEvent>
+	{
+	public:
+		static SleepStartSink* Get()
+		{
+			static SleepStartSink sink;
+			return &sink;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESSleepStartEvent* a_event, RE::BSTEventSource<RE::TESSleepStartEvent>*) override
+		{
+			if (a_event) {
+				OnSleepStart(a_event->sleepStartTime, a_event->desiredSleepEndTime);
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	class MenuSink final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+	{
+	public:
+		static MenuSink* Get()
+		{
+			static MenuSink sink;
+			return &sink;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+		{
+			if (a_event && !a_event->opening && a_event->menuName == RE::SleepWaitMenu::MENU_NAME) {
+				bool watched = false;
+				std::uint32_t steps = 0;
+				{
+					std::scoped_lock lk(g_lock);
+					watched = g_skipActive;
+					steps = g_skipSteps;
+					if (watched) {
+						g_skipGuardUntil = (std::chrono::steady_clock::now() + 1500ms).time_since_epoch().count();
+					}
+				}
+				if (watched) {
+					logger::info("Sleep/Wait Menu closed after {} watched steps: the room is checked every frame for 1.5 s more", steps);
+				}
+				if (g_ready) {
+					SKSE::GetTaskInterface()->AddTask([] { GuardRoom("Sleep/Wait Menu closed, frame"); });
+				}
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
 	// ---------------------------------------------------------------- the co-save
 	constexpr std::uint32_t kRecord = 'ROOM';
 	constexpr std::uint32_t kQuestRecord = 'QVER';
+	constexpr std::uint32_t kRentRecord = 'RENT';  // version 17
 	constexpr std::uint32_t kQuestLayout = 2;  // 2 = quest with Seat and Guest aliases (1.0.8)
 	constexpr std::uint32_t kRecordVersion = 2;  // 2 = the door's own owner (version 4)
 
@@ -1464,6 +2226,11 @@ namespace
 		if (a_intfc->OpenRecord(kQuestRecord, 1)) {
 			a_intfc->WriteRecordData(kQuestLayout);
 		}
+		if (a_intfc->OpenRecord(kRentRecord, 1)) {
+			a_intfc->WriteRecordData(g_rent.bed);
+			a_intfc->WriteRecordData(g_rent.until);
+			a_intfc->WriteRecordData(g_rent.paidByUs);
+		}
 	}
 
 	RE::FormID Resolve(SKSE::SerializationInterface* a_intfc, RE::FormID a_id)
@@ -1483,7 +2250,20 @@ namespace
 		g_said.clear();
 		std::uint32_t type, version, length;
 		g_restartQuest = true;
+		g_rent = {};
+		g_skipGuardUntil = 0;
+		g_skipActive = false;
+		g_skipPrev.clear();
+		g_skipKept.clear();
+		g_lastSeen.clear();
 		while (a_intfc->GetNextRecordInfo(type, version, length)) {
+			if (type == kRentRecord && version == 1) {
+				a_intfc->ReadRecordData(g_rent.bed);
+				a_intfc->ReadRecordData(g_rent.until);
+				a_intfc->ReadRecordData(g_rent.paidByUs);
+				g_rent.bed = Resolve(a_intfc, g_rent.bed);
+				continue;
+			}
 			if (type == kQuestRecord) {
 				std::uint32_t layout = 0;
 				a_intfc->ReadRecordData(layout);
@@ -1517,13 +2297,20 @@ namespace
 			d.door = Resolve(a_intfc, d.door);
 			d.key = Resolve(a_intfc, d.key);
 		}
-		logger::info("loaded: bed {:08X}, active {}", g_st.bed, g_st.active);
+		logger::info("loaded: bed {:08X}, active {}; rent of bed {:08X} until day {:.3f} (0 = not known), paid by us {}", g_st.bed, g_st.active,
+			g_rent.bed, g_rent.until, g_rent.paidByUs);
 	}
 
 	void OnRevert(SKSE::SerializationInterface*)
 	{
 		std::scoped_lock lk(g_lock);
 		g_st = {};
+		g_rent = {};
+		g_skipGuardUntil = 0;
+		g_skipActive = false;
+		g_skipPrev.clear();
+		g_skipKept.clear();
+		g_lastSeen.clear();
 		g_lastEval.clear();
 		g_inSince.clear();
 		g_atDoorSince.clear();
@@ -1536,6 +2323,14 @@ namespace
 	{
 		std::thread([] {
 			for (;;) {
+				// version 18: right after a watched sleep/wait the room is checked every frame (about every 15 ms)
+				if (SkipGuardOn()) {
+					std::this_thread::sleep_for(15ms);
+					if (g_ready) {
+						SKSE::GetTaskInterface()->AddTask([] { GuardRoom("after the time skip, frame"); });
+					}
+					continue;
+				}
 				std::this_thread::sleep_for(500ms);
 				if (g_ready) {
 					SKSE::GetTaskInterface()->AddTask([] { Tick(); });
@@ -1562,6 +2357,13 @@ namespace
 					return;
 				}
 				logger::info("ready: faction {:08X}, quest {:08X}", g_evicted->GetFormID(), g_quest->GetFormID());
+				if (auto* events = RE::ScriptEventSourceHolder::GetSingleton()) {
+					events->GetEventSource<RE::TESSleepStartEvent>()->AddEventSink(SleepStartSink::Get());
+				}
+				if (auto* ui = RE::UI::GetSingleton()) {
+					ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
+				}
+				logger::info("watching: sleep start (rent paid then), Sleep/Wait Menu closing");
 				StartTicker();
 			}
 			break;
@@ -1582,8 +2384,10 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	// version 15: keep the last 5 logs (InnRoomPrivacy.log is this session, InnRoomPrivacy.1.log the one before, up to .4.log)
 	SKSE::Init(a_skse, { .logRotate = 4 });
-	logger::info("InnRoomPrivacy 15 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("InnRoomPrivacy 19 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
+	SKSE::AllocTrampoline(64);
+	InstallSleepStepHook();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('IRPV');
 	ser->SetSaveCallback(OnSave);
