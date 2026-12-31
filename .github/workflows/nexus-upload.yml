@@ -97,6 +97,47 @@ jobs:
             gh release create "$tag" "dist/InnRoomPrivacy-$VERSION.zip" --target "$GITHUB_SHA" --title "Do Not Disturb - Inn Room Privacy $VERSION" --notes-file notes.txt
           fi
 
+      # Before the upload: an entry added through the API only shows on the Changelogs tab once Nexus rebuilds the page,
+      # and the upload is what makes it rebuild. (The upload action posts its changelog after the upload.)
+      - name: Post changelog
+        if: steps.in.outputs.skip != 'true'
+        env:
+          KEY: ${{ secrets.NEXUSMODS_API_KEY }}
+          MOD_ID: ${{ vars.NEXUSMODS_MOD_ID || '7318624474018' }}
+          VERSION: ${{ steps.in.outputs.version }}
+          TEXT: ${{ steps.in.outputs.text }}
+        shell: python3 {0}
+        run: |
+          import html, json, os, re, sys, time, urllib.error, urllib.request
+          mod, ver, text = os.environ["MOD_ID"].strip(), os.environ["VERSION"].strip(), os.environ["TEXT"].replace("\r", "")
+          # only this version's part when the text holds the whole history
+          parts = re.split(r"(?im)^(?=(?:version|v) ?\d[\w.]*(?: *:? *$| *:? *[(-]))", text)
+          if len(parts) > 2:
+              text = next((p for p in parts if re.match(r"(?i)(?:version|v) ?" + re.escape(ver) + r"(?![\w.])", p)), text)
+          text = text.strip()
+          if not text:
+              print("::notice::No changelog text for version " + ver); sys.exit(0)
+          def call(url, body=None):
+              r = urllib.request.Request("https://api.nexusmods.com" + url, data=json.dumps(body).encode() if body else None,
+                  headers={"apikey": os.environ["KEY"], "Content-Type": "application/json", "User-Agent": "tonycubed2-release"})
+              try:
+                  with urllib.request.urlopen(r, timeout=60) as a: return a.status, a.read().decode()
+              except urllib.error.HTTPError as e: return e.code, e.read().decode(errors="replace")
+          def norm(s): return re.sub(r"\s+", " ", html.unescape(s)).strip()
+          def there():
+              game = {110: "skyrim", 130: "newvegas", 1151: "fallout4", 1704: "skyrimspecialedition", 4187: "starfield"}[int(mod) >> 32]
+              code, a = call("/v1/games/%s/mods/%d/changelogs.json" % (game, int(mod) & 0xFFFFFFFF))
+              if code != 200: print("Reading the changelogs: HTTP %s %s" % (code, a[:200])); return None
+              a = json.loads(a) or {}
+              have = {norm(x) for x in a.get(ver, [])} if isinstance(a, dict) else set()
+              return all(norm(x) in have for x in text.split("\n") if norm(x))
+          if there():
+              print("::notice::Nexus already has this changelog for version " + ver + ": not posted again"); sys.exit(0)
+          code, a = call("/v3/mods/%s/changelogs" % mod, {"version": ver, "changelog": text})
+          print("HTTP", code, a[:500])
+          if code != 201:
+              print("::error::Nexus refused the changelog (HTTP %s): %s. Nothing was uploaded." % (code, a[:300].replace("\n", " "))); sys.exit(1)
+
       - name: Upload to Nexus Mods
         if: steps.in.outputs.skip != 'true'
         uses: Nexus-Mods/upload-action@main
@@ -107,5 +148,42 @@ jobs:
           display_name: Do Not Disturb - Inn Room Privacy
           version: ${{ steps.in.outputs.version }}
           mod_id: ${{ vars.NEXUSMODS_MOD_ID || '7318624474018' }}
-          changelog: ${{ steps.in.outputs.text }}
           update_mod_version: true
+
+      - name: Check the changelog on Nexus
+        if: steps.in.outputs.skip != 'true'
+        env:
+          KEY: ${{ secrets.NEXUSMODS_API_KEY }}
+          MOD_ID: ${{ vars.NEXUSMODS_MOD_ID || '7318624474018' }}
+          VERSION: ${{ steps.in.outputs.version }}
+          TEXT: ${{ steps.in.outputs.text }}
+        shell: python3 {0}
+        run: |
+          import html, json, os, re, sys, time, urllib.error, urllib.request
+          mod, ver, text = os.environ["MOD_ID"].strip(), os.environ["VERSION"].strip(), os.environ["TEXT"].replace("\r", "")
+          # only this version's part when the text holds the whole history
+          parts = re.split(r"(?im)^(?=(?:version|v) ?\d[\w.]*(?: *:? *$| *:? *[(-]))", text)
+          if len(parts) > 2:
+              text = next((p for p in parts if re.match(r"(?i)(?:version|v) ?" + re.escape(ver) + r"(?![\w.])", p)), text)
+          text = text.strip()
+          if not text:
+              print("::notice::No changelog text for version " + ver); sys.exit(0)
+          def call(url, body=None):
+              r = urllib.request.Request("https://api.nexusmods.com" + url, data=json.dumps(body).encode() if body else None,
+                  headers={"apikey": os.environ["KEY"], "Content-Type": "application/json", "User-Agent": "tonycubed2-release"})
+              try:
+                  with urllib.request.urlopen(r, timeout=60) as a: return a.status, a.read().decode()
+              except urllib.error.HTTPError as e: return e.code, e.read().decode(errors="replace")
+          def norm(s): return re.sub(r"\s+", " ", html.unescape(s)).strip()
+          def there():
+              game = {110: "skyrim", 130: "newvegas", 1151: "fallout4", 1704: "skyrimspecialedition", 4187: "starfield"}[int(mod) >> 32]
+              code, a = call("/v1/games/%s/mods/%d/changelogs.json" % (game, int(mod) & 0xFFFFFFFF))
+              if code != 200: print("Reading the changelogs: HTTP %s %s" % (code, a[:200])); return None
+              a = json.loads(a) or {}
+              have = {norm(x) for x in a.get(ver, [])} if isinstance(a, dict) else set()
+              return all(norm(x) in have for x in text.split("\n") if norm(x))
+          for i in range(9):
+              if there():
+                  print("::notice::Changelog for version " + ver + " is on Nexus"); sys.exit(0)
+              time.sleep(10)
+          print("::error::The file is uploaded, but Nexus does not show the changelog for version " + ver + ". Add it by hand on the mod page (do not run this again)."); sys.exit(1)
